@@ -2,30 +2,32 @@ import streamlit as str_visuals
 import pandas as pd
 import plotly.express as px
 
-# 1. PAGE SETUP (Premium Dark Theme Configuration)
+# 1. PAGE SETUP (Premium Dark Theme Configuration matching Stripe & Linear dashboards)
 str_visuals.set_page_config(
     page_title="Steamio Analytics Hub",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# 2. SECURE LIVE DATA CONNECTION
-# Replace the link below with your modified Google Sheet CSV Export link
-SHEET_URL = "https://docs.google.com/spreadsheets/d/1OQr1dk1kkhpfe_4Jc0QABODDDwn-0YsFg-YmNu1lJnI/export?format=csv"
-
-@str_visuals.cache_data(ttl=300) # Auto-refreshes data every 5 minutes
-def fetch_live_data():
-    # Reads the sheet directly into a clean digital table
-    df = pd.read_csv(SHEET_URL)
-    df['Date'] = pd.to_datetime(df['Date'])
-    df['Final_Total'] = pd.to_numeric(df['Final_Total'], errors='coerce').fillna(0)
-    df['Qty'] = pd.to_numeric(df['Qty'], errors='coerce').fillna(0)
-    return df
-
+# 2. CONNECT DIRECTLY TO YOUR SECURE SUPABASE VAULT
 try:
-    data_frame = fetch_live_data()
+    # Streamlit automatically fetches the secret URI password you saved in the setup settings
+    db_connection = str_visuals.connection("postgresql", type="sql")
+    
+    @str_visuals.cache_data(ttl=120) # Auto-refresh cache every 2 minutes for real-time manual updates
+    def fetch_vault_data():
+        # Pull records directly from your clean database table matching new exact column names
+        df = db_connection.query("SELECT id, sale_date, timestamp, invoice_no, item_name, price, qty, final_total, category FROM steamio_historical_sales;", ttl="2m")
+        
+        # Safe format converting to prevent structural chart failures
+        df['sale_date'] = pd.to_datetime(df['sale_date'])
+        df['final_total'] = pd.to_numeric(df['final_total']).fillna(0)
+        df['qty'] = pd.to_numeric(df['qty']).fillna(0)
+        return df
+
+    data_frame = fetch_vault_data()
 except Exception as e:
-    str_visuals.error("Could not connect to Google Sheets. Verify your link formatting.")
+    str_visuals.error(f"Database sync failed. Verify your Streamlit Secrets configuration credentials. Details: {e}")
     str_visuals.stop()
 
 # 3. SIDEBAR NAVIGATION CONTROLS
@@ -36,72 +38,80 @@ dashboard_tab = str_visuals.sidebar.radio(
     ["Executive Overview", "Dimsum Analytics", "Sushi Analytics", "Noodles Analytics", "Inventory Planning"]
 )
 
+# Safe fallback layout protection if data hasn't finished importing into Supabase yet
+if data_frame.empty:
+    str_visuals.info("Your cloud vault connection is secure, but the database table is empty. Please upload your historical CSV file into Supabase to bring your charts to life!")
+    str_visuals.stop()
+
 # 4. TAB 1: EXECUTIVE OVERVIEW DIAGNOSTICS
 if dashboard_tab == "Executive Overview":
     str_visuals.title("📈 Executive Overview Hub")
     
-    # Calculate high-level summary boxes
-    total_sales = data_frame['Final_Total'].sum()
-    total_orders = data_frame['Invoice_No'].nunique() if 'Invoice_No' in data_frame.columns else len(data_frame)
+    # Live Calculations using your new explicit field names
+    total_sales = data_frame['final_total'].sum()
+    total_orders = data_frame['invoice_no'].nunique()
     avg_order_val = total_sales / total_orders if total_orders > 0 else 0
     
-    # Draw premium metric layout cards
+    # Premium metric performance visual layout
     col1, col2, col3 = str_visuals.columns(3)
     col1.metric("Gross Revenue", f"₹{total_sales:,.2f}")
     col2.metric("Total Order Volume", f"{total_orders:,}")
     col3.metric("Average Order Value (AOV)", f"₹{avg_order_val:,.2f}")
     
-    # Main continuous timeline graph
-    str_visuals.subheader("30-Day Velocity Runway")
-    timeline = data_frame.groupby('Date')['Final_Total'].sum().reset_index()
-    fig_time = px.area(timeline, x='Date', y='Final_Total', title="Daily Revenue Progression")
-    fig_time.update_traces(line_color='#10b981') # Premium Emerald Accent Color
+    # Real-time continuous timeline area trend
+    str_visuals.subheader("Operational Revenue Progression Line")
+    timeline = data_frame.groupby('sale_date')['final_total'].sum().reset_index()
+    fig_time = px.area(timeline, x='sale_date', y='final_total', title="Daily Revenue Timeline Velocity")
+    fig_time.update_traces(line_color='#10b981') # Premium Emerald Accent Palette
     str_visuals.plotly_chart(fig_time, use_container_width=True)
     
-    # Top Product Rankings Tables
+    # Top Product Rankings Mix Panels
     col_left, col_right = str_visuals.columns(2)
     with col_left:
         str_visuals.subheader("🔥 Top Fast-Moving Items")
-        fast_items = data_frame.groupby('Item_Name')['Qty'].sum().reset_index()
-        fast_items = fast_items.sort_values(by='Qty', ascending=False).head(5)
+        fast_items = data_frame.groupby('item_name')['qty'].sum().reset_index()
+        fast_items = fast_items.sort_values(by='qty', ascending=False).head(10)
+        fast_items.columns = ['Menu Item Name', 'Total Units Sold']
         str_visuals.dataframe(fast_items, use_container_width=True, hide_index=True)
         
     with col_right:
-        str_visuals.subheader("📊 Category Sales Breakdown")
-        cat_mix = data_frame.groupby('Category')['Final_Total'].sum().reset_index()
-        fig_pie = px.pie(cat_mix, values='Final_Total', names='Category', hole=0.4)
+        str_visuals.subheader("📊 Category Sales Breakdown Share")
+        cat_mix = data_frame.groupby('category')['final_total'].sum().reset_index()
+        fig_pie = px.pie(cat_mix, values='final_total', names='category', hole=0.4)
         str_visuals.plotly_chart(fig_pie, use_container_width=True)
 
-# 5. GENERIC CATEGORY EXPLORATION ENGINE (Dimsum, Sushi, Noodles)
+# 5. CATEGORY EXPLORATION ENGINE MODULES (Dimsum, Sushi, Noodles)
 elif dashboard_tab in ["Dimsum Analytics", "Sushi Analytics", "Noodles Analytics"]:
-    target_category = dashboard_tab.split()[0] # Extracts 'Dimsum', 'Sushi', or 'Noodles'
-    str_visuals.title(f"🥟 {target_category} Performance Segment")
+    target_category = dashboard_tab.split()[0] # Automatically pulls 'Dimsum', 'Sushi', or 'Noodles'
+    str_visuals.title(f"🥟 {target_category} Performance Segment Diagnostics")
     
-    # Filter the giant table to only show the chosen food type
-    filtered_df = data_frame[data_frame['Category'].str.lower() == target_category.lower()]
+    # Clean text-matching parsing filters
+    filtered_df = data_frame[data_frame['category'].str.lower().str.strip() == target_category.lower()]
     
     if filtered_df.empty:
-        str_visuals.warning(f"No active data rows found matching the category text: '{target_category}'")
+        str_visuals.warning(f"No active data entries found inside your database matching the specific tag classification: '{target_category}'")
     else:
-        # Show category items sorted by popularity
-        str_visuals.subheader(f"Top Earning {target_category} SKUs")
-        sku_performance = filtered_df.groupby('Item_Name')['Final_Total'].sum().reset_index().sort_values(by='Final_Total', ascending=False)
-        fig_bar = px.bar(sku_performance, x='Final_Total', y='Item_Name', orientation='h')
+        str_visuals.subheader(f"Top Earning {target_category} Menu SKUs")
+        sku_performance = filtered_df.groupby('item_name')['final_total'].sum().reset_index().sort_values(by='final_total', ascending=False).head(15)
+        fig_bar = px.bar(sku_performance, x='final_total', y='item_name', orientation='h', labels={'final_total': 'Total Revenue Generated (₹)', 'item_name': 'Menu SKU'})
+        fig_bar.update_layout(yaxis={'categoryorder':'total ascending'})
         str_visuals.plotly_chart(fig_bar, use_container_width=True)
 
 # 6. TAB 5: PREDICTIVE INVENTORY RUNWAY TARGETS
 elif dashboard_tab == "Inventory Planning":
-    str_visuals.title("📦 Central Kitchen & Production Planning")
-    str_visuals.write("Dynamic recipe ingredient recommendations based on trailing item sales velocity.")
+    str_visuals.title("📦 Central Kitchen Runways & Production Planning")
+    str_visuals.write("Predictive batch recommendations matching trailing restaurant operations sales velocity data inputs.")
     
-    # Generate simple inventory projections
-    str_visuals.subheader("Next 24h Recommended Production Batch Targets")
-    prep_forecast = data_frame.groupby('Item_Name')['Qty'].sum().reset_index()
-    # Simple algorithm: average daily demand plus a 25% safety stock buffer
-    prep_forecast['Recommended_Daily_Prep_Units'] = (prep_forecast['Qty'] / 7 * 1.25).round(0).astype(int)
+    str_visuals.subheader("Next 24h Recommended Kitchen Production Batch Targets")
+    prep_forecast = data_frame.groupby('item_name')['qty'].sum().reset_index()
     
-    str_visuals.dataframe(
-        prep_forecast[['Item_Name', 'Recommended_Daily_Prep_Units']].sort_values(by='Recommended_Daily_Prep_Units', ascending=False), 
-        use_container_width=True, 
-        hide_index=True
-    )
+    # Algorithmic calculation finding average units per day scaled up by a 30% safety surge padding cushion
+    days_span = (data_frame['sale_date'].max() - data_frame['sale_date'].min()).days
+    if days_span <= 0: days_span = 1
+    
+    prep_forecast['Rec_Daily_Units'] = (prep_forecast['qty'] / days_span * 1.30).round(0).astype(int)
+    
+    output_forecast = prep_forecast[['item_name', 'Rec_Daily_Units']].sort_values(by='Rec_Daily_Units', ascending=False)
+    output_forecast.columns = ['Menu Item Name', 'Recommended Next-Day Preparation (Units)']
+    
+    str_visuals.dataframe(output_forecast, use_container_width=True, hide_index=True)
