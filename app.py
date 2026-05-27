@@ -2,51 +2,58 @@ import streamlit as str_visuals
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import re
 
-# 1. PREMIUM DASHBOARD PAGE CONFIGURATION
+# 1. PAGE SETUP
 str_visuals.set_page_config(
     page_title="Steamio Executive Intelligence Hub",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# 2. SECURE CLOUD VAULT CONNECTION RETRIEVAL
+# 2. DATABASE CONNECTION
 try:
     db_connection = str_visuals.connection("postgresql", type="sql")
-    
+
     @str_visuals.cache_data(ttl=120)
     def fetch_analytics_vault():
-        # Retrieve all explicit transaction fields
-        df = db_connection.query("SELECT id, sale_date, timestamp, invoice_no, item_name, price, qty, final_total, category FROM steamio_historical_sales;", ttl="2m")
-        
-        # Hard structural standard formatting
+        df = db_connection.query(
+            "SELECT id, sale_date, timestamp, invoice_no, item_name, price, qty, final_total, category FROM steamio_historical_sales;",
+            ttl="2m"
+        )
         df['sale_date'] = pd.to_datetime(df['sale_date'])
-        df['final_total'] = pd.to_numeric(df['final_total']).fillna(0)
-        df['qty'] = pd.to_numeric(df['qty']).fillna(0)
-        
-        # Extra time dimensions for macro trend aggregation
+        df['final_total'] = pd.to_numeric(df['final_total']).fillna(0).astype(int)
+        df['qty'] = pd.to_numeric(df['qty']).fillna(0).astype(int)
+        df['price'] = pd.to_numeric(df['price']).fillna(0).astype(int)
+
+        # Week start (Monday) as a date label
+        df['Week_Start'] = df['sale_date'] - pd.to_timedelta(df['sale_date'].dt.dayofweek, unit='D')
+        df['Week_Label'] = df['Week_Start'].dt.strftime('%d %b %Y')
+
         df['YearMonth'] = df['sale_date'].dt.to_period('M').astype(str)
-        df['Week_Number'] = df['sale_date'].dt.isocalendar().week
         df['Day_of_Week'] = df['sale_date'].dt.day_name()
+
+        # Grouped sushi base name: strip "(4 pieces)" / "(8 pieces)" etc.
+        df['item_base'] = df['item_name'].str.replace(r'\s*\(\d+\s*pieces?\)', '', regex=True).str.strip()
+
         return df
 
     data_frame = fetch_analytics_vault()
 except Exception as e:
-    str_visuals.error(f"Database extraction failed. Ensure secrets are configured. Details: {e}")
+    str_visuals.error(f"Database connection failed. Details: {e}")
     str_visuals.stop()
 
-# Protection banner for unpopulated tables
 if data_frame.empty:
-    str_visuals.info("Cloud Vault Connected. Please proceed with importing your clean historical sales CSV via the Supabase Table Editor panel.")
+    str_visuals.info("Cloud vault connected but table is empty.")
     str_visuals.stop()
 
-# 3. SIDEBAR NAVIGATION CONTROLS
+# 3. SIDEBAR
 str_visuals.sidebar.title("🍱 Steamio Engine v2.0")
 str_visuals.sidebar.write("HSR Layout, Bangalore | Pure Veg Gourmet Asian")
 str_visuals.sidebar.markdown("---")
 
 dashboard_tab = str_visuals.sidebar.radio(
-    "Select Intelligence Dashboard Node",
+    "Select Dashboard",
     [
         "🏆 Executive Command Center",
         "📊 Menu Mix & Category Share",
@@ -57,189 +64,526 @@ dashboard_tab = str_visuals.sidebar.radio(
     ]
 )
 
-# --- SECTION 1: EXECUTIVE COMMAND CENTER ---
+# ─── HELPER ───────────────────────────────────────────────────────────────────
+def fmt_inr(val):
+    return f"₹{int(val):,}"
+
+DOW_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+
+# ─── SECTION 1: EXECUTIVE COMMAND CENTER ──────────────────────────────────────
 if dashboard_tab == "🏆 Executive Command Center":
     str_visuals.title("📈 Executive Command Center")
-    
-    # Core Financial KPIs
-    total_revenue = data_frame['final_total'].sum()
-    total_bills = data_frame['invoice_no'].nunique()
-    aov_metric = total_revenue / total_bills if total_bills > 0 else 0
-    total_units = data_frame['qty'].sum()
-    
-    kpi_col1, kpi_col2, kpi_col3, kpi_col4 = str_visuals.columns(4)
-    kpi_col1.metric("Gross Revenue", f"₹{total_revenue:,.2f}")
-    kpi_col2.metric("Total Order Volume (Distinct Bills)", f"{total_bills:,}")
-    kpi_col3.metric("Average Order Value (AOV)", f"₹{aov_metric:,.2f}")
-    kpi_col4.metric("Total Food Units Plates Sold", f"{total_units:,}")
-    
+
+    total_revenue = int(data_frame['final_total'].sum())
+    total_bills   = data_frame['invoice_no'].nunique()
+    aov_metric    = round(total_revenue / total_bills, 2) if total_bills > 0 else 0
+    total_units   = int(data_frame['qty'].sum())
+
+    k1, k2, k3, k4 = str_visuals.columns(4)
+    k1.metric("Gross Revenue",                    fmt_inr(total_revenue))
+    k2.metric("Total Distinct Bills",             f"{total_bills:,}")
+    k3.metric("Average Order Value (AOV)",        fmt_inr(aov_metric))
+    k4.metric("Total Plates Sold",                f"{total_units:,}")
+
     str_visuals.markdown("---")
-    str_visuals.subheader("📈 Time-Series Performance Matrices")
-    
-    trend_type = str_visuals.radio("Toggle Horizon Dimension View", ["Daily Trends", "Weekly Growth Trends", "Monthly Performance Trends"], horizontal=True)
-    
-    if trend_type == "Daily Trends":
+    str_visuals.subheader("📈 Time-Series Performance")
+
+    trend = str_visuals.radio("View", ["Daily", "Weekly", "Monthly"], horizontal=True)
+
+    if trend == "Daily":
         daily_rev = data_frame.groupby('sale_date')['final_total'].sum().reset_index()
         daily_ord = data_frame.groupby('sale_date')['invoice_no'].nunique().reset_index()
-        
+        daily_rev['final_total'] = daily_rev['final_total'].astype(int)
+
         c1, c2 = str_visuals.columns(2)
-        c1.plotly_chart(px.area(daily_rev, x='sale_date', y='final_total', title="Daily Revenue Velocity Line (₹)", color_discrete_sequence=['#10b981']), use_container_width=True)
-        c2.plotly_chart(px.bar(daily_ord, x='sale_date', y='invoice_no', title="Daily Distinct Bills Ordered (Footfall)", color_discrete_sequence=['#3b82f6']), use_container_width=True)
-        
-    elif trend_type == "Weekly Growth Trends":
-        weekly_rev = data_frame.groupby('Week_Number')['final_total'].sum().reset_index()
-        weekly_ord = data_frame.groupby('Week_Number')['invoice_no'].nunique().reset_index()
-        
+        fig1 = px.area(daily_rev, x='sale_date', y='final_total',
+                       title="Daily Revenue (₹)", color_discrete_sequence=['#10b981'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+
+        fig2 = px.bar(daily_ord, x='sale_date', y='invoice_no',
+                      title="Daily Bills (Footfall)", color_discrete_sequence=['#3b82f6'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif trend == "Weekly":
+        weekly_rev = data_frame.groupby('Week_Label')['final_total'].sum().reset_index()
+        weekly_ord = data_frame.groupby('Week_Label')['invoice_no'].nunique().reset_index()
+        # sort by actual week start date
+        week_map = data_frame[['Week_Label', 'Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        weekly_rev = weekly_rev.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        weekly_ord = weekly_ord.sort_values('Week_Label', key=lambda s: s.map(week_map))
+
         c1, c2 = str_visuals.columns(2)
-        c1.plotly_chart(px.line(weekly_rev, x='Week_Number', y='final_total', title="Weekly Net Revenue Momentum (₹)", markers=True, color_discrete_sequence=['#10b981']), use_container_width=True)
-        c2.plotly_chart(px.bar(weekly_ord, x='Week_Number', y='invoice_no', title="Weekly Consolidated Order Volume Density", color_discrete_sequence=['#3b82f6']), use_container_width=True)
-        
-    elif trend_type == "Monthly Performance Trends":
+        fig1 = px.line(weekly_rev, x='Week_Label', y='final_total',
+                       title="Weekly Revenue (₹)", markers=True, color_discrete_sequence=['#10b981'])
+        fig1.update_yaxes(tickformat=',d')
+        fig1.update_xaxes(title="Week Starting")
+        c1.plotly_chart(fig1, use_container_width=True)
+
+        fig2 = px.bar(weekly_ord, x='Week_Label', y='invoice_no',
+                      title="Weekly Bill Count", color_discrete_sequence=['#3b82f6'])
+        fig2.update_xaxes(title="Week Starting")
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif trend == "Monthly":
         monthly_rev = data_frame.groupby('YearMonth')['final_total'].sum().reset_index()
         monthly_ord = data_frame.groupby('YearMonth')['invoice_no'].nunique().reset_index()
-        
-        c1, c2 = str_visuals.columns(2)
-        c1.plotly_chart(px.bar(monthly_rev, x='YearMonth', y='final_total', title="Monthly Financial Intake Runway (₹)", color_discrete_sequence=['#10b981']), use_container_width=True)
-        c2.plotly_chart(px.line(monthly_ord, x='YearMonth', y='invoice_no', title="Monthly Base Guest Transactions Count", markers=True, color_discrete_sequence=['#3b82f6']), use_container_width=True)
 
-# --- SECTION 2: MENU MIX & CATEGORY SHARE ---
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(monthly_rev, x='YearMonth', y='final_total',
+                      title="Monthly Revenue (₹)", color_discrete_sequence=['#10b981'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+
+        fig2 = px.line(monthly_ord, x='YearMonth', y='invoice_no',
+                       title="Monthly Bill Count", markers=True, color_discrete_sequence=['#3b82f6'])
+        c2.plotly_chart(fig2, use_container_width=True)
+
+# ─── SECTION 2: MENU MIX ──────────────────────────────────────────────────────
 elif dashboard_tab == "📊 Menu Mix & Category Share":
     str_visuals.title("📊 Strategic Menu Mix Diagnostics")
-    
+
     col_left, col_right = str_visuals.columns(2)
-    
     with col_left:
-        str_visuals.subheader("Total Revenue Contribution by Share")
+        str_visuals.subheader("Revenue Share by Category")
         cat_rev = data_frame.groupby('category')['final_total'].sum().reset_index()
-        str_visuals.plotly_chart(px.pie(cat_rev, values='final_total', names='category', hole=0.4, color_discrete_sequence=px.colors.qualitative.Pastel), use_container_width=True)
-        
+        str_visuals.plotly_chart(
+            px.pie(cat_rev, values='final_total', names='category', hole=0.4,
+                   color_discrete_sequence=px.colors.qualitative.Pastel),
+            use_container_width=True
+        )
     with col_right:
-        str_visuals.subheader("Plates Volume Movement by Category")
-        cat_qty = data_frame.groupby('category')['qty'].sum().reset_index().sort_values(by='qty', ascending=False)
-        str_visuals.plotly_chart(px.bar(cat_qty, x='qty', y='category', orientation='h', color='category', color_discrete_sequence=px.colors.qualitative.Safe), use_container_width=True)
+        str_visuals.subheader("Plates Volume by Category")
+        cat_qty = data_frame.groupby('category')['qty'].sum().reset_index().sort_values('qty', ascending=False)
+        str_visuals.plotly_chart(
+            px.bar(cat_qty, x='qty', y='category', orientation='h',
+                   color='category', color_discrete_sequence=px.colors.qualitative.Safe),
+            use_container_width=True
+        )
 
     str_visuals.markdown("---")
-    str_visuals.subheader("🏆 Absolute Top Best-Selling Items across Whole Menu")
-    top_overall = data_frame.groupby(['item_name', 'category'])['qty'].sum().reset_index().sort_values(by='qty', ascending=False).head(15)
-    top_overall.columns = ['Menu Item Name', 'Core Category Block', 'Total Units Dispatched']
-    str_visuals.dataframe(top_overall, use_container_width=True, hide_index=True)
+    str_visuals.subheader("🏆 Top 15 Best-Selling Items (All Menu)")
+    top = data_frame.groupby(['item_name', 'category']).agg(
+        qty=('qty', 'sum'), revenue=('final_total', 'sum')
+    ).reset_index().sort_values('qty', ascending=False).head(15)
+    top.columns = ['Item Name', 'Category', 'Total Units', 'Total Revenue (₹)']
+    str_visuals.dataframe(top, use_container_width=True, hide_index=True)
 
-# --- SECTION 3: DIMSUM SEGMENT HUB ---
+# ─── SECTION 3: DIMSUM SEGMENT HUB ────────────────────────────────────────────
 elif dashboard_tab == "🥟 Dimsum Segment Hub":
-    str_visuals.title("🥟 Dimsum Vertical Segmentation Hub")
-    
-    dimsum_df = data_frame[data_frame['category'].str.lower().str.strip() == 'dimsum']
-    
+    str_visuals.title("🥟 Dimsum Segment Hub")
+
+    dimsum_df = data_frame[data_frame['category'].str.lower().str.strip() == 'dimsum'].copy()
+
     if dimsum_df.empty:
-        str_visuals.warning("No rows categorized as 'Dimsum' detected in database tables.")
-    else:
-        top_dimsum = dimsum_df.groupby('item_name')['qty'].sum().reset_index().sort_values(by='qty', ascending=False).iloc[0]['item_name']
-        str_visuals.info(f"🏆 Current Dimsum Champion Item: **{top_dimsum}**")
-        
-        str_visuals.subheader("Dimsum Category Velocity Over Time")
-        sub_tab = str_visuals.radio("Dimsum Metric Target Filter", ["Daily Plate Volume", "Weekly Plate Volume", "Monthly Plate Volume"], horizontal=True)
-        
-        if sub_tab == "Daily Plate Volume":
-            metric_df = dimsum_df.groupby('sale_date')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.area(metric_df, x='sale_date', y='qty', title="Daily Dimsum Plates Sold", color_discrete_sequence=['#8b5cf6']), use_container_width=True)
-        elif sub_tab == "Weekly Plate Volume":
-            metric_df = dimsum_df.groupby('Week_Number')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.line(metric_df, x='Week_Number', y='qty', title="Weekly Aggregated Dimsum Volume Run", markers=True, color_discrete_sequence=['#8b5cf6']), use_container_width=True)
-        elif sub_tab == "Monthly Plate Volume":
-            metric_df = dimsum_df.groupby('YearMonth')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.bar(metric_df, x='YearMonth', y='qty', title="Monthly Total Consolidated Dimsum Dispatches", color_discrete_sequence=['#8b5cf6']), use_container_width=True)
+        str_visuals.warning("No Dimsum data found.")
+        str_visuals.stop()
 
-# --- SECTION 4: SUSHI SEGMENT HUB ---
+    # Category-level KPIs
+    d_rev  = int(dimsum_df['final_total'].sum())
+    d_qty  = int(dimsum_df['qty'].sum())
+    d_items = dimsum_df['item_name'].nunique()
+    champion = dimsum_df.groupby('item_name')['qty'].sum().idxmax()
+
+    k1, k2, k3, k4 = str_visuals.columns(4)
+    k1.metric("Total Dimsum Revenue", fmt_inr(d_rev))
+    k2.metric("Total Plates Sold",    f"{d_qty:,}")
+    k3.metric("Unique SKUs",          str(d_items))
+    k4.metric("🏆 Champion",          champion)
+
+    str_visuals.markdown("---")
+
+    # ── A: ALL-DIMSUM DISTRIBUTION ──
+    str_visuals.subheader("📊 All Dimsum Items — Volume & Revenue Distribution")
+    d_agg = dimsum_df.groupby('item_name').agg(
+        qty=('qty', 'sum'), revenue=('final_total', 'sum')
+    ).reset_index().sort_values('qty', ascending=False)
+
+    ca, cb = str_visuals.columns(2)
+    with ca:
+        fig = px.bar(d_agg, x='qty', y='item_name', orientation='h',
+                     title="Plates Sold per Dimsum Item",
+                     color='qty', color_continuous_scale='Greens',
+                     labels={'item_name': 'Item', 'qty': 'Plates'})
+        fig.update_layout(yaxis={'categoryorder': 'total ascending'})
+        str_visuals.plotly_chart(fig, use_container_width=True)
+    with cb:
+        fig = px.bar(d_agg.sort_values('revenue', ascending=False),
+                     x='revenue', y='item_name', orientation='h',
+                     title="Revenue per Dimsum Item (₹)",
+                     color='revenue', color_continuous_scale='Teal',
+                     labels={'item_name': 'Item', 'revenue': '₹'})
+        fig.update_layout(yaxis={'categoryorder': 'total ascending'})
+        fig.update_xaxes(tickformat=',d')
+        str_visuals.plotly_chart(fig, use_container_width=True)
+
+    str_visuals.markdown("---")
+
+    # ── B: TIME-TREND FOR ALL DIMSUMS (category total) ──
+    str_visuals.subheader("📈 Dimsum Category Trend Over Time")
+    time_view = str_visuals.radio("Time Horizon", ["Daily", "Weekly", "Monthly"],
+                                   horizontal=True, key="dimsum_trend")
+
+    if time_view == "Daily":
+        t = dimsum_df.groupby('sale_date').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.area(t, x='sale_date', y='qty', title="Daily Dimsum Plates",
+                       color_discrete_sequence=['#8b5cf6'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.area(t, x='sale_date', y='revenue', title="Daily Dimsum Revenue (₹)",
+                       color_discrete_sequence=['#6d28d9'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif time_view == "Weekly":
+        t = dimsum_df.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        week_map = dimsum_df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        t = t.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.line(t, x='Week_Label', y='qty', title="Weekly Dimsum Plates",
+                       markers=True, color_discrete_sequence=['#8b5cf6'])
+        fig1.update_xaxes(title="Week Starting")
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.line(t, x='Week_Label', y='revenue', title="Weekly Dimsum Revenue (₹)",
+                       markers=True, color_discrete_sequence=['#6d28d9'])
+        fig2.update_xaxes(title="Week Starting")
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif time_view == "Monthly":
+        t = dimsum_df.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(t, x='YearMonth', y='qty', title="Monthly Dimsum Plates",
+                      color_discrete_sequence=['#8b5cf6'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Dimsum Revenue (₹)",
+                      color_discrete_sequence=['#6d28d9'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    str_visuals.markdown("---")
+
+    # ── C: PER-ITEM DRILLDOWN ──
+    str_visuals.subheader("🔍 Per-Item Dimsum Drilldown")
+    selected_dimsum = str_visuals.selectbox("Select Dimsum Item", sorted(dimsum_df['item_name'].unique()))
+    item_df = dimsum_df[dimsum_df['item_name'] == selected_dimsum]
+
+    ia, ib = str_visuals.columns(2)
+    ia.metric("Item Total Revenue", fmt_inr(item_df['final_total'].sum()))
+    ib.metric("Item Total Plates",  f"{int(item_df['qty'].sum()):,}")
+
+    item_view = str_visuals.radio("Breakdown", ["Weekly", "Monthly"], horizontal=True, key="dimsum_item")
+
+    if item_view == "Weekly":
+        it = item_df.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        week_map = item_df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        it = it.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {selected_dimsum}",
+                      color_discrete_sequence=['#8b5cf6'])
+        fig1.update_xaxes(title="Week Starting"); fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {selected_dimsum}",
+                      color_discrete_sequence=['#6d28d9'])
+        fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+    else:
+        it = item_df.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {selected_dimsum}",
+                      color_discrete_sequence=['#8b5cf6'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {selected_dimsum}",
+                      color_discrete_sequence=['#6d28d9'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+# ─── SECTION 4: SUSHI SEGMENT HUB ─────────────────────────────────────────────
 elif dashboard_tab == "🍣 Sushi Segment Hub":
-    str_visuals.title("🍣 Sushi Vertical Segmentation Hub")
-    
-    sushi_df = data_frame[data_frame['category'].str.lower().str.strip() == 'sushi']
-    
-    if sushi_df.empty:
-        str_visuals.warning("No rows categorized as 'Sushi' detected in database tables.")
-    else:
-        top_sushi = sushi_df.groupby('item_name')['qty'].sum().reset_index().sort_values(by='qty', ascending=False).iloc[0]['item_name']
-        str_visuals.info(f"🏆 Current Sushi Champion Item: **{top_sushi}**")
-        
-        str_visuals.subheader("Sushi Category Velocity Over Time")
-        sub_tab_s = str_visuals.radio("Sushi Metric Target Filter", ["Daily Roll Volume", "Weekly Roll Volume", "Monthly Roll Volume"], horizontal=True)
-        
-        if sub_tab_s == "Daily Roll Volume":
-            metric_df = sushi_df.groupby('sale_date')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.area(metric_df, x='sale_date', y='qty', title="Daily Sushi Plates Sold", color_discrete_sequence=['#ec4899']), use_container_width=True)
-        elif sub_tab_s == "Weekly Roll Volume":
-            metric_df = sushi_df.groupby('Week_Number')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.line(metric_df, x='Week_Number', y='qty', title="Weekly Aggregated Sushi Volume Run", markers=True, color_discrete_sequence=['#ec4899']), use_container_width=True)
-        elif sub_tab_s == "Monthly Roll Volume":
-            metric_df = sushi_df.groupby('YearMonth')['qty'].sum().reset_index()
-            str_visuals.plotly_chart(px.bar(metric_df, x='YearMonth', y='qty', title="Monthly Total Consolidated Sushi Dispatches", color_discrete_sequence=['#ec4899']), use_container_width=True)
+    str_visuals.title("🍣 Sushi Segment Hub")
 
-# --- SECTION 5: GRANULAR ITEM EXPLORER ---
+    sushi_df = data_frame[data_frame['category'].str.lower().str.strip() == 'sushi'].copy()
+
+    if sushi_df.empty:
+        str_visuals.warning("No Sushi data found.")
+        str_visuals.stop()
+
+    s_rev  = int(sushi_df['final_total'].sum())
+    s_qty  = int(sushi_df['qty'].sum())
+    s_items = sushi_df['item_name'].nunique()
+    s_groups = sushi_df['item_base'].nunique()
+    champion = sushi_df.groupby('item_base')['qty'].sum().idxmax()
+
+    k1, k2, k3, k4 = str_visuals.columns(4)
+    k1.metric("Total Sushi Revenue",  fmt_inr(s_rev))
+    k2.metric("Total Plates Sold",    f"{s_qty:,}")
+    k3.metric("Exact SKUs",           str(s_items))
+    k4.metric("🏆 Champion (Group)",  champion)
+
+    str_visuals.markdown("---")
+
+    view_mode = str_visuals.radio("View Mode", ["Grouped (e.g. California Veg)", "Exact SKU (4pc / 8pc separate)"],
+                                   horizontal=True, key="sushi_mode")
+
+    if view_mode == "Grouped (e.g. California Veg)":
+        s_agg = sushi_df.groupby('item_base').agg(
+            qty=('qty','sum'), revenue=('final_total','sum')
+        ).reset_index().sort_values('qty', ascending=False)
+        name_col = 'item_base'
+        title_suffix = "(Grouped)"
+    else:
+        s_agg = sushi_df.groupby('item_name').agg(
+            qty=('qty','sum'), revenue=('final_total','sum')
+        ).reset_index().sort_values('qty', ascending=False)
+        name_col = 'item_name'
+        title_suffix = "(Exact SKU)"
+
+    ca, cb = str_visuals.columns(2)
+    with ca:
+        fig = px.bar(s_agg, x='qty', y=name_col, orientation='h',
+                     title=f"Plates Sold per Sushi {title_suffix}",
+                     color='qty', color_continuous_scale='Pinkyl',
+                     labels={name_col: 'Item', 'qty': 'Plates'})
+        fig.update_layout(yaxis={'categoryorder': 'total ascending'})
+        str_visuals.plotly_chart(fig, use_container_width=True)
+    with cb:
+        fig = px.bar(s_agg.sort_values('revenue', ascending=False),
+                     x='revenue', y=name_col, orientation='h',
+                     title=f"Revenue per Sushi {title_suffix} (₹)",
+                     color='revenue', color_continuous_scale='RdPu',
+                     labels={name_col: 'Item', 'revenue': '₹'})
+        fig.update_layout(yaxis={'categoryorder': 'total ascending'})
+        fig.update_xaxes(tickformat=',d')
+        str_visuals.plotly_chart(fig, use_container_width=True)
+
+    str_visuals.markdown("---")
+
+    # Time trend
+    str_visuals.subheader("📈 Sushi Category Trend Over Time")
+    time_view = str_visuals.radio("Time Horizon", ["Daily", "Weekly", "Monthly"],
+                                   horizontal=True, key="sushi_trend")
+
+    if time_view == "Daily":
+        t = sushi_df.groupby('sale_date').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.area(t, x='sale_date', y='qty', title="Daily Sushi Plates",
+                       color_discrete_sequence=['#ec4899'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.area(t, x='sale_date', y='revenue', title="Daily Sushi Revenue (₹)",
+                       color_discrete_sequence=['#be185d'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif time_view == "Weekly":
+        t = sushi_df.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        week_map = sushi_df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        t = t.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.line(t, x='Week_Label', y='qty', title="Weekly Sushi Plates",
+                       markers=True, color_discrete_sequence=['#ec4899'])
+        fig1.update_xaxes(title="Week Starting"); fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.line(t, x='Week_Label', y='revenue', title="Weekly Sushi Revenue (₹)",
+                       markers=True, color_discrete_sequence=['#be185d'])
+        fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif time_view == "Monthly":
+        t = sushi_df.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(t, x='YearMonth', y='qty', title="Monthly Sushi Plates",
+                      color_discrete_sequence=['#ec4899'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Sushi Revenue (₹)",
+                      color_discrete_sequence=['#be185d'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    str_visuals.markdown("---")
+
+    # Per-item drilldown
+    str_visuals.subheader("🔍 Per-Item Sushi Drilldown")
+    drill_mode = str_visuals.radio("Drill by", ["Grouped", "Exact SKU"], horizontal=True, key="sushi_drill_mode")
+
+    if drill_mode == "Grouped":
+        item_list = sorted(sushi_df['item_base'].unique())
+        selected = str_visuals.selectbox("Select Sushi Group", item_list, key="sushi_drill_sel")
+        item_df = sushi_df[sushi_df['item_base'] == selected]
+    else:
+        item_list = sorted(sushi_df['item_name'].unique())
+        selected = str_visuals.selectbox("Select Exact Sushi SKU", item_list, key="sushi_drill_sel2")
+        item_df = sushi_df[sushi_df['item_name'] == selected]
+
+    ia, ib = str_visuals.columns(2)
+    ia.metric("Item Total Revenue", fmt_inr(item_df['final_total'].sum()))
+    ib.metric("Item Total Plates",  f"{int(item_df['qty'].sum()):,}")
+
+    item_view = str_visuals.radio("Breakdown", ["Weekly", "Monthly"], horizontal=True, key="sushi_item")
+
+    if item_view == "Weekly":
+        it = item_df.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        week_map = item_df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        it = it.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {selected}",
+                      color_discrete_sequence=['#ec4899'])
+        fig1.update_xaxes(title="Week Starting"); fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {selected}",
+                      color_discrete_sequence=['#be185d'])
+        fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+    else:
+        it = item_df.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {selected}",
+                      color_discrete_sequence=['#ec4899'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {selected}",
+                      color_discrete_sequence=['#be185d'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+# ─── SECTION 5: GRANULAR ITEM EXPLORER ────────────────────────────────────────
 elif dashboard_tab == "🔍 Granular Item Explorer":
     str_visuals.title("🔍 Menu SKU Micro-Trends Analyzer")
-    str_visuals.write("Isolate individual menu items to dissect their lifecycle trends.")
-    
-    unique_items_list = sorted(data_frame['item_name'].unique())
-    selected_item = str_visuals.selectbox("Select Menu Item Target Focus", unique_items_list, index=0)
-    
-    item_isolated_df = data_frame[data_frame['item_name'] == selected_item]
-    
-    item_revenue = item_isolated_df['final_total'].sum()
-    item_qty = item_isolated_df['qty'].sum()
-    
-    sc1, sc2 = str_visuals.columns(2)
-    sc1.metric(f"Total Lifetime Sales Value (INR)", f"₹{item_revenue:,.2f}")
-    sc2.metric(f"Total Physical Plates Handed Out", f"{item_qty:,} Units")
-    
-    str_visuals.markdown("---")
-    str_visuals.subheader(f"📊 Lifecycle Demand Velocity Profiles for: {selected_item}")
-    
-    view_tier = str_visuals.radio("Time Horizon Focus", ["Daily Item Count", "Weekly Item Count", "Monthly Item Count"], horizontal=True)
-    
-    if view_tier == "Daily Item Count":
-        agg_item = item_isolated_df.groupby('sale_date')['qty'].sum().reset_index()
-        str_visuals.plotly_chart(px.line(agg_item, x='sale_date', y='qty', title=f"Daily Run Rates - {selected_item}", markers=True, color_discrete_sequence=['#f59e0b']), use_container_width=True)
-    elif view_tier == "Weekly Item Count":
-        agg_item = item_isolated_df.groupby('Week_Number')['qty'].sum().reset_index()
-        str_visuals.plotly_chart(px.bar(agg_item, x='Week_Number', y='qty', title=f"Weekly Total Batches Moved - {selected_item}", color_discrete_sequence=['#f59e0b']), use_container_width=True)
-    elif view_tier == "Monthly Item Count":
-        agg_item = item_isolated_df.groupby('YearMonth')['qty'].sum().reset_index()
-        str_visuals.plotly_chart(px.bar(agg_item, x='YearMonth', y='qty', title=f"Monthly Rolling Traction Performance - {selected_item}", color_discrete_sequence=['#f59e0b']), use_container_width=True)
 
-# --- SECTION 6: CENTRAL KITCHEN PRODUCTION PLANNER ---
-elif dashboard_tab == "📦 Central Kitchen Production Planner":
-    str_visuals.title("📦 Predictive Central Kitchen Engine")
-    str_visuals.write("Day-of-Week consistency matrix models designed to optimize kitchen batch size prep cycles.")
-    
-    str_visuals.markdown("### 🗓️ Day-of-Week Consistency Profile Analysis")
-    
-    unique_skus = sorted(data_frame['item_name'].unique())
-    target_sku = str_visuals.selectbox("Choose Target Item for Day-of-Week Consistency Analysis", unique_skus, index=0)
-    
-    sku_block = data_frame[data_frame['item_name'] == target_sku]
-    
-    # Isolate individual weekday averages to look at specific days (e.g. Monday vs Monday)
-    weekday_profile = sku_block.groupby(['Day_of_Week', 'sale_date'])['qty'].sum().reset_index()
-    weekday_averages = weekday_profile.groupby('Day_of_Week')['qty'].mean().reindex(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']).reset_index()
-    weekday_averages.columns = ['Day of Week', 'Average Historic Unit Demand']
-    
-    str_visuals.plotly_chart(px.bar(weekday_averages, x='Day of Week', y='Average Historic Unit Demand', title=f"Day-Of-Week Historic Consistency Profile: {target_sku}", color='Average Historic Unit Demand', color_continuous_scale='Viridis'), use_container_width=True)
-    
+    categories = ['All'] + sorted(data_frame['category'].unique())
+    sel_cat = str_visuals.selectbox("Filter by Category", categories)
+
+    if sel_cat == 'All':
+        pool = data_frame
+    else:
+        pool = data_frame[data_frame['category'] == sel_cat]
+
+    selected_item = str_visuals.selectbox("Select Menu Item", sorted(pool['item_name'].unique()))
+    item_df = data_frame[data_frame['item_name'] == selected_item]
+
+    sc1, sc2 = str_visuals.columns(2)
+    sc1.metric("Total Revenue", fmt_inr(item_df['final_total'].sum()))
+    sc2.metric("Total Plates",  f"{int(item_df['qty'].sum()):,}")
+
     str_visuals.markdown("---")
-    str_visuals.subheader("🚀 Central Kitchen Next-Day Preparation Targets Builder")
-    
-    # Adjustable Safety Buffer Slider
-    buffer_pct = str_visuals.slider("Adjust Central Kitchen Safety Buffer Padding Cushion (%)", min_value=0, max_value=50, value=25, step=5)
-    
-    # Algorithmic preparation projections mapping
-    total_days_tracked = (data_frame['sale_date'].max() - data_frame['sale_date'].min()).days
-    if total_days_tracked <= 0: total_days_tracked = 1
-    
-    kitchen_base = data_frame.groupby(['item_name', 'category'])['qty'].sum().reset_index()
-    kitchen_base['Baseline_Daily_Average'] = kitchen_base['qty'] / total_days_tracked
-    kitchen_base['Recommended_Production_Batch'] = (kitchen_base['Baseline_Daily_Average'] * (1 + (buffer_pct / 100))).round(0).astype(int)
-    
-    clean_planner_output = kitchen_base[['item_name', 'category', 'Recommended_Production_Batch']].sort_values(by='Recommended_Production_Batch', ascending=False)
-    clean_planner_output.columns = ['Menu SKU Item Name', 'Category Pillar', f'Recommended Batch Prep Output (with {buffer_pct}% Buffer Included)']
-    
-    str_visuals.dataframe(clean_planner_output, use_container_width=True, hide_index=True)
+    view_tier = str_visuals.radio("Time Horizon", ["Daily", "Weekly", "Monthly"], horizontal=True)
+
+    if view_tier == "Daily":
+        agg = item_df.groupby('sale_date').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.line(agg, x='sale_date', y='qty', title=f"Daily Plates — {selected_item}",
+                       markers=True, color_discrete_sequence=['#f59e0b'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.line(agg, x='sale_date', y='revenue', title=f"Daily Revenue — {selected_item}",
+                       markers=True, color_discrete_sequence=['#d97706'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif view_tier == "Weekly":
+        agg = item_df.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        week_map = item_df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start']
+        agg = agg.sort_values('Week_Label', key=lambda s: s.map(week_map))
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(agg, x='Week_Label', y='qty', title=f"Weekly Plates — {selected_item}",
+                      color_discrete_sequence=['#f59e0b'])
+        fig1.update_xaxes(title="Week Starting"); fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(agg, x='Week_Label', y='revenue', title=f"Weekly Revenue — {selected_item}",
+                      color_discrete_sequence=['#d97706'])
+        fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+    elif view_tier == "Monthly":
+        agg = item_df.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
+        c1, c2 = str_visuals.columns(2)
+        fig1 = px.bar(agg, x='YearMonth', y='qty', title=f"Monthly Plates — {selected_item}",
+                      color_discrete_sequence=['#f59e0b'])
+        fig1.update_yaxes(tickformat=',d')
+        c1.plotly_chart(fig1, use_container_width=True)
+        fig2 = px.bar(agg, x='YearMonth', y='revenue', title=f"Monthly Revenue — {selected_item}",
+                      color_discrete_sequence=['#d97706'])
+        fig2.update_yaxes(tickformat=',d')
+        c2.plotly_chart(fig2, use_container_width=True)
+
+# ─── SECTION 6: CENTRAL KITCHEN PRODUCTION PLANNER ────────────────────────────
+elif dashboard_tab == "📦 Central Kitchen Production Planner":
+    str_visuals.title("📦 Central Kitchen Production Planner")
+    str_visuals.write("Based on historical sales, how many units should the kitchen prep on each day of the week?")
+
+    # Filter by category for focus
+    categories = ['All'] + sorted(data_frame['category'].unique())
+    sel_cat = str_visuals.selectbox("Filter by Category", categories, key="kitchen_cat")
+
+    if sel_cat == 'All':
+        pool = data_frame
+    else:
+        pool = data_frame[data_frame['category'] == sel_cat]
+
+    # Adjustable buffer
+    buffer_pct = str_visuals.slider("Safety Buffer (%)", min_value=0, max_value=50, value=25, step=5)
+
+    str_visuals.markdown("---")
+
+    # ── A: Day-of-Week profile for selected item ──
+    str_visuals.subheader("🗓️ Day-of-Week Profile — Per Item")
+
+    selected_item = str_visuals.selectbox("Select Item", sorted(pool['item_name'].unique()), key="kitchen_item")
+    sku_df = pool[pool['item_name'] == selected_item]
+
+    # For each (day_of_week, date) pair — sum qty that day, then average across all occurrences of that weekday
+    dow_daily = sku_df.groupby(['Day_of_Week', 'sale_date'])['qty'].sum().reset_index()
+    dow_avg   = dow_daily.groupby('Day_of_Week')['qty'].mean().reindex(DOW_ORDER).reset_index()
+    dow_avg.columns = ['Day of Week', 'Avg Units Sold']
+    dow_avg['Avg Units Sold'] = dow_avg['Avg Units Sold'].fillna(0)
+    dow_avg['Recommended Prep'] = (dow_avg['Avg Units Sold'] * (1 + buffer_pct / 100)).round(0).astype(int)
+
+    fig = px.bar(dow_avg, x='Day of Week', y='Recommended Prep',
+                 title=f"Recommended Daily Prep — {selected_item} (with {buffer_pct}% buffer)",
+                 color='Recommended Prep', color_continuous_scale='Viridis',
+                 text='Recommended Prep')
+    fig.update_traces(textposition='outside')
+    fig.update_yaxes(tickformat=',d')
+    str_visuals.plotly_chart(fig, use_container_width=True)
+
+    str_visuals.dataframe(
+        dow_avg.rename(columns={'Avg Units Sold': 'Avg Historic Sales / Day'}),
+        use_container_width=True, hide_index=True
+    )
+
+    str_visuals.markdown("---")
+
+    # ── B: Full Production Table — all items in selected category ──
+    str_visuals.subheader(f"📋 Full Production Schedule — All Items ({sel_cat})")
+
+    total_days_per_dow = {}
+    for d in DOW_ORDER:
+        days_with_data = pool[pool['Day_of_Week'] == d]['sale_date'].nunique()
+        total_days_per_dow[d] = max(days_with_data, 1)
+
+    # Build pivot: rows = items, cols = days
+    kitchen_rows = []
+    for item, grp in pool.groupby('item_name'):
+        row = {'Item': item}
+        item_total = 0
+        for d in DOW_ORDER:
+            day_grp = grp[grp['Day_of_Week'] == d]
+            # sum per date, then average
+            if day_grp.empty:
+                avg = 0.0
+            else:
+                avg = day_grp.groupby('sale_date')['qty'].sum().mean()
+            rec = round(avg * (1 + buffer_pct / 100))
+            row[d] = int(rec)
+            item_total += rec
+        row['Weekly Total'] = int(item_total)
+        kitchen_rows.append(row)
+
+    kitchen_table = pd.DataFrame(kitchen_rows).sort_values('Weekly Total', ascending=False)
+    str_visuals.dataframe(kitchen_table, use_container_width=True, hide_index=True)
