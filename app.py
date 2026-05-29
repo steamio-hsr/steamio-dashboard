@@ -94,17 +94,22 @@ if tab == "🏆 Executive Performance Cockpit":
     total_units   = int(df['qty'].sum())
     days          = df['sale_date'].nunique()
 
-    # Daily AOV, Weekly AOV, Weekend AOV
-    daily_aov_ser  = df.groupby('sale_date').apply(
-        lambda x: x['final_total'].sum() / x['invoice_no'].nunique() if x['invoice_no'].nunique() > 0 else 0,
+    # ── AOV — correct method: compute per-day AOV, then average within the subset ──
+    # per-day AOV = that day's revenue / that day's distinct bills
+    per_day = df.groupby('sale_date').apply(
+        lambda x: x['final_total'].sum() / x['invoice_no'].nunique()
+                  if x['invoice_no'].nunique() > 0 else None,
         include_groups=False
-    )
-    weekly_aov_ser = df.groupby('Week_Label').apply(
-        lambda x: x['final_total'].sum() / x['invoice_no'].nunique() if x['invoice_no'].nunique() > 0 else 0,
-        include_groups=False
-    )
-    wknd = df[df['is_weekend']]
-    weekend_aov = (wknd['final_total'].sum() / wknd['invoice_no'].nunique()) if wknd['invoice_no'].nunique() > 0 else 0
+    ).dropna()
+    per_day.index = pd.to_datetime(per_day.index)
+    per_day_dow = per_day.index.day_name()
+
+    # Avg Daily AOV  = mean of Mon–Fri day-level AOVs
+    wkday_aov = per_day[~per_day_dow.isin(['Saturday','Sunday'])].mean()
+    # Avg Weekly AOV = mean across ALL days (Mon–Sun)
+    weekly_aov = per_day.mean()
+    # Weekend AOV    = mean of Sat–Sun day-level AOVs
+    wknd_aov = per_day[per_day_dow.isin(['Saturday','Sunday'])].mean()
 
     st.subheader("📌 Core KPIs")
     c1,c2,c3,c4 = st.columns(4)
@@ -115,52 +120,83 @@ if tab == "🏆 Executive Performance Cockpit":
 
     st.markdown("---")
     st.subheader("📐 AOV Breakdown")
-    st.caption("AOV = Average Order Value (revenue ÷ distinct bills)")
+    st.caption(
+        "AOV = Average Order Value. Method: compute each operating day's AOV (revenue ÷ bills), "
+        "then average those day-level AOVs within the subset."
+    )
     a1,a2,a3 = st.columns(3)
-    a1.metric("Avg Daily AOV",   inr(daily_aov_ser.mean()),
-              help="Mean of (each day's revenue ÷ that day's bill count)")
-    a2.metric("Avg Weekly AOV",  inr(weekly_aov_ser.mean()),
-              help="Mean of (each week's revenue ÷ that week's bill count)")
-    a3.metric("Weekend AOV",     inr(weekend_aov),
-              help="Total Saturday+Sunday revenue ÷ weekend bill count")
+    a1.metric("Avg Weekday AOV (Mon–Fri)",  inr(wkday_aov),
+              help="Mean of per-day AOV values for Mon–Fri days in the selected period")
+    a2.metric("Avg Overall AOV (All Days)", inr(weekly_aov),
+              help="Mean of per-day AOV values across all 7 days in the selected period")
+    a3.metric("Avg Weekend AOV (Sat–Sun)",  inr(wknd_aov)  if not pd.isna(wknd_aov) else "N/A",
+              help="Mean of per-day AOV values for Sat–Sun days in the selected period")
 
-    st.caption("💡 **Daily AOV** = average spend per bill on a typical day. "
-               "**Weekly AOV** = average spend per bill across a full week. "
-               "**Weekend AOV** = how much customers spend on Sat/Sun — usually higher.")
+    st.caption(
+        "💡 **Weekday AOV** (Mon–Fri) — your typical working-day customer spend. "
+        "**Overall AOV** (all 7 days) — blended average across the full period. "
+        "**Weekend AOV** (Sat–Sun) — weekend customers typically spend more."
+    )
 
     st.markdown("---")
     st.subheader("📈 Growth KPIs")
 
-    today_data = df[df['sale_date'] == df['sale_date'].max()]
-    yest_data  = df[df['sale_date'] == df['sale_date'].max() - pd.Timedelta(days=1)]
-    today_rev  = int(today_data['final_total'].sum())
-    yest_rev   = int(yest_data['final_total'].sum())
-    vs_yest    = ((today_rev - yest_rev) / yest_rev * 100) if yest_rev > 0 else 0
+    # All growth KPIs are anchored to the LAST date in the selected range
+    cutoff    = df['sale_date'].max()
+    anchor_d  = df['sale_date'].min()
+    range_days = (cutoff - anchor_d).days + 1
 
-    last_week_same_day = df[df['sale_date'] == df['sale_date'].max() - pd.Timedelta(days=7)]
-    lw_rev = int(last_week_same_day['final_total'].sum())
-    vs_lw  = ((today_rev - lw_rev) / lw_rev * 100) if lw_rev > 0 else 0
+    st.info(
+        f"📌 **Anchor date: {cutoff.date()}** (last day in your selected period). "
+        f"All comparisons below are relative to this date — not today's calendar date. "
+        f"Your selection spans **{range_days} days** ({anchor_d.date()} → {cutoff.date()})."
+    )
 
-    # WoW: last 7 days vs prev 7 days
-    cutoff   = df['sale_date'].max()
+    # Day-level metrics: anchored to cutoff vs cutoff-1
+    last_day_rev  = int(df[df['sale_date'] == cutoff]['final_total'].sum())
+    prev_day_rev  = int(df[df['sale_date'] == cutoff - pd.Timedelta(days=1)]['final_total'].sum())
+    vs_yest       = ((last_day_rev - prev_day_rev) / prev_day_rev * 100) if prev_day_rev > 0 else 0
+
+    # Same weekday last week
+    same_day_lw   = df[df['sale_date'] == cutoff - pd.Timedelta(days=7)]['final_total'].sum()
+    vs_lw         = ((last_day_rev - same_day_lw) / same_day_lw * 100) if same_day_lw > 0 else 0
+
+    # WoW: 7-day window ending at cutoff vs same 7-day window one week prior
     this_wk  = df[df['sale_date'] > cutoff - pd.Timedelta(days=7)]['final_total'].sum()
     prev_wk  = df[(df['sale_date'] > cutoff - pd.Timedelta(days=14)) &
                   (df['sale_date'] <= cutoff - pd.Timedelta(days=7))]['final_total'].sum()
     wow      = ((this_wk - prev_wk) / prev_wk * 100) if prev_wk > 0 else 0
 
-    # MoM
-    this_mo  = df[df['YearMonth'] == df['YearMonth'].max()]['final_total'].sum()
-    prev_mos = sorted(df['YearMonth'].unique())
-    prev_mo_rev = 0
-    if len(prev_mos) >= 2:
-        prev_mo_rev = df[df['YearMonth'] == prev_mos[-2]]['final_total'].sum()
-    mom = ((this_mo - prev_mo_rev) / prev_mo_rev * 100) if prev_mo_rev > 0 else 0
+    # MoM: current month in range vs prior month
+    this_mo     = df[df['YearMonth'] == df['YearMonth'].max()]['final_total'].sum()
+    prev_mos    = sorted(df['YearMonth'].unique())
+    prev_mo_rev = df[df['YearMonth'] == prev_mos[-2]]['final_total'].sum() if len(prev_mos) >= 2 else 0
+    mom         = ((this_mo - prev_mo_rev) / prev_mo_rev * 100) if prev_mo_rev > 0 else 0
+
+    cutoff_dow = cutoff.day_name()
+    prev_dow   = (cutoff - pd.Timedelta(days=7)).date()
 
     g1,g2,g3,g4 = st.columns(4)
-    g1.metric("Revenue vs Yesterday",        inr(today_rev), pct(vs_yest))
-    g2.metric("Same Day Last Week",          inr(lw_rev),    pct(vs_lw))
-    g3.metric("WoW Growth (Last 7d)",        inr(int(this_wk)), pct(wow))
-    g4.metric("MoM Growth",                  inr(int(this_mo)), pct(mom))
+    g1.metric(
+        f"Last Day vs Day Before",
+        inr(last_day_rev), pct(vs_yest),
+        help=f"{cutoff.date()} revenue vs {(cutoff - pd.Timedelta(days=1)).date()}"
+    )
+    g2.metric(
+        f"Last {cutoff_dow} vs Same Day Prior Week",
+        inr(last_day_rev), pct(vs_lw),
+        help=f"{cutoff.date()} vs {prev_dow} — same weekday, one week earlier"
+    )
+    g3.metric(
+        "WoW (Last 7d vs Prior 7d)",
+        inr(int(this_wk)), pct(wow),
+        help=f"Revenue from the 7 days ending {cutoff.date()} vs the 7 days before that"
+    )
+    g4.metric(
+        "MoM (Current vs Prior Month)",
+        inr(int(this_mo)), pct(mom),
+        help=f"{df['YearMonth'].max()} vs {prev_mos[-2] if len(prev_mos)>=2 else 'N/A'}"
+    )
 
     st.markdown("---")
     st.subheader("⚡ Productivity KPIs")
@@ -202,10 +238,14 @@ if tab == "🏆 Executive Performance Cockpit":
 
     d1,d2,d3 = st.columns(3)
     d1.metric("Peak Hour",              f"{peak_hour}:00–{peak_hour+1}:00",
-              f"₹{peak_hr_rev:,} revenue that hour")
-    d2.metric("Peak Day Contribution",  str(peak_day.date()), f"{peak_day_pct}% of total revenue")
+              f"₹{peak_hr_rev:,} cumulative across all days in period")
+    d2.metric("Peak Day",               str(peak_day.date()), f"{peak_day_pct}% of period's total revenue")
     d3.metric("Weekend Revenue Share",  f"{wknd_pct}%",
-              f"Wknd ₹{wknd_rev:,}  |  Wkday ₹{wkday_rev:,}")
+              f"All Sat+Sun in period: ₹{wknd_rev:,}  |  All Mon–Fri: ₹{wkday_rev:,}")
+    st.caption(
+        f"⚠️ These metrics cover the **full selected period** ({anchor_d.date()} → {cutoff.date()}). "
+        f"Peak Hour = hour with highest cumulative revenue summed across all {days} operating days."
+    )
 
     st.markdown("---")
     st.subheader("🍽️ Menu KPIs")
@@ -230,6 +270,7 @@ if tab == "🏆 Executive Performance Cockpit":
         fig = px.area(t, x='sale_date', y='final_total',
                       title="Daily Revenue (₹)", color_discrete_sequence=['#10b981'])
         fig.update_yaxes(tickformat=',d')
+        fig.update_traces(mode='lines+markers')
         st.plotly_chart(fig, use_container_width=True)
 
         t2 = df.groupby('sale_date')['invoice_no'].nunique().reset_index()
@@ -475,13 +516,15 @@ elif tab == "🥟 Dimsum Segment Hub":
     rev_per_sku = d_rev / d_skus if d_skus > 0 else 0
     qty_per_sku = d_qty / d_skus if d_skus > 0 else 0
 
-    k1,k2,k3,k4,k5,k6 = st.columns(6)
+    k1,k2,k3,k4 = st.columns(4)
     k1.metric("Total Revenue",     inr(d_rev))
     k2.metric("Total Plates",      f"{d_qty:,}")
-    k3.metric("Bill Penetration",  f"{d_bp}%",  help="% of bills that included a Dimsum item")
+    k3.metric("Bill Penetration",  f"{d_bp}%",  help="% of all bills in the period that included a Dimsum item")
     k4.metric("Unique SKUs",       str(d_skus))
+
+    k5,k6,_,_ = st.columns(4)
     k5.metric("Revenue / SKU",     inr(rev_per_sku))
-    k6.metric("🏆 Champion",       champ)
+    k6.metric("🏆 Champion SKU",   champ)
 
     st.markdown("---")
     st.subheader("📊 All Dimsum Items — Volume & Revenue")
@@ -511,9 +554,9 @@ elif tab == "🥟 Dimsum Segment Hub":
     if tv == "Daily":
         t = dim.groupby('sale_date').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         fig = px.area(t, x='sale_date', y='qty', title="Daily Dimsum Plates", color_discrete_sequence=['#8b5cf6'])
-        fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
+        fig.update_yaxes(tickformat=',d'); fig.update_traces(mode='lines+markers'); st.plotly_chart(fig, use_container_width=True)
         fig2 = px.area(t, x='sale_date', y='revenue', title="Daily Dimsum Revenue (₹)", color_discrete_sequence=['#6d28d9'])
-        fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
+        fig2.update_yaxes(tickformat=',d'); fig2.update_traces(mode='lines+markers'); st.plotly_chart(fig2, use_container_width=True)
     elif tv == "Weekly":
         t = dim.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         t = t.sort_values('Week_Label', key=lambda s: week_sort_key(s, dim))
@@ -591,12 +634,14 @@ elif tab == "🍣 Sushi Segment Hub":
     s_skus = sus['item_name'].nunique()
     champ  = sus.groupby('item_base')['qty'].sum().idxmax()
 
-    k1,k2,k3,k4,k5 = st.columns(5)
+    k1,k2,k3,k4 = st.columns(4)
     k1.metric("Total Revenue",    inr(s_rev))
     k2.metric("Total Plates",     f"{s_qty:,}")
-    k3.metric("Bill Penetration", f"{s_bp}%", help="% of bills that included a Sushi item")
+    k3.metric("Bill Penetration", f"{s_bp}%", help="% of all bills in the period that included a Sushi item")
     k4.metric("Exact SKUs",       str(s_skus))
-    k5.metric("🏆 Champion",      champ)
+
+    k5,_,_,_ = st.columns(4)
+    k5.metric("🏆 Champion SKU",  champ)
 
     st.markdown("---")
     mode = st.radio("View Mode", ["Grouped (e.g. California Veg = 4pc+8pc combined)",
@@ -628,9 +673,9 @@ elif tab == "🍣 Sushi Segment Hub":
     if tv2 == "Daily":
         t = sus.groupby('sale_date').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         fig = px.area(t, x='sale_date', y='qty', title="Daily Sushi Plates", color_discrete_sequence=['#ec4899'])
-        fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
+        fig.update_yaxes(tickformat=',d'); fig.update_traces(mode='lines+markers'); st.plotly_chart(fig, use_container_width=True)
         fig2 = px.area(t, x='sale_date', y='revenue', title="Daily Sushi Revenue (₹)", color_discrete_sequence=['#be185d'])
-        fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
+        fig2.update_yaxes(tickformat=',d'); fig2.update_traces(mode='lines+markers'); st.plotly_chart(fig2, use_container_width=True)
     elif tv2 == "Weekly":
         t = sus.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         t = t.sort_values('Week_Label', key=lambda s: week_sort_key(s, sus))
