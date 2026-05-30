@@ -67,7 +67,8 @@ tab = st.sidebar.radio("Select Dashboard", [
     "🔍 SKU Intelligence Explorer",
     "📦 Central Kitchen Planner",
     "🏥 Operations Health Monitor",
-    "💡 Insights & Recommendations"
+    "💡 Insights & Recommendations",
+    "⬆️ Upload New Data"
 ])
 
 # ── HELPERS ────────────────────────────────────────────────────────────────────
@@ -1102,3 +1103,178 @@ elif tab == "💡 Insights & Recommendations":
     st.markdown("---")
     st.caption("These insights are generated automatically from POS data patterns. "
                "Add food cost data to unlock profitability-level recommendations.")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TAB 10 — UPLOAD NEW DATA
+# ─────────────────────────────────────────────────────────────────────────────
+elif tab == "⬆️ Upload New Data":
+    st.title("⬆️ Upload New Sales Data")
+    st.caption("Upload your Petpooja CSV export. New rows are inserted; duplicates are automatically skipped.")
+
+    # ── HOW TO EXPORT FROM PETPOOJA ──
+    with st.expander("📖 How to export from Petpooja (click to expand)", expanded=False):
+        st.markdown("""
+**Steps to get the Item-wise Sales report from Petpooja:**
+
+1. Log in to your **Petpooja dashboard** → go to **Reports**
+2. Select **Item-wise Sales Report**
+3. Set the date range to the period you want to add (e.g. yesterday, last 7 days)
+4. Click **Export → CSV / Excel**
+5. Come back here and upload that file below
+
+The dashboard will automatically map columns, skip any rows already in the database, and refresh your charts.
+        """)
+
+    st.markdown("---")
+
+    # ── EXPECTED FORMAT ──
+    st.subheader("Expected CSV Format")
+    st.caption("Your CSV should have these columns (column names are flexible — we auto-detect them):")
+    st.dataframe(pd.DataFrame([{
+        'sale_date': '2026-05-24',
+        'timestamp': '2026-05-24 19:30:00',
+        'invoice_no': '1042',
+        'item_name': 'Chilli Cream Cheese',
+        'price': '239',
+        'qty': '1',
+        'final_total': '239',
+        'category': 'Dimsum'
+    }]), use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+
+    # ── FILE UPLOADER ──
+    uploaded = st.file_uploader(
+        "Drop your Petpooja CSV here",
+        type=["csv"],
+        help="Export the Item-wise Sales report from Petpooja and upload it here."
+    )
+
+    if uploaded is not None:
+        try:
+            raw_upload = pd.read_csv(uploaded)
+        except Exception as e:
+            st.error(f"Could not read file: {e}")
+            st.stop()
+
+        st.subheader("📋 Preview of Uploaded File")
+        st.dataframe(raw_upload.head(10), use_container_width=True, hide_index=True)
+        st.caption(f"File has **{len(raw_upload):,} rows** and columns: `{list(raw_upload.columns)}`")
+
+        # ── COLUMN MAPPING ──
+        # Flexible detection: map common Petpooja column variations to standard names
+        COL_MAP = {
+            'sale_date':   ['sale_date', 'date', 'bill_date', 'order_date', 'Sale Date', 'Date'],
+            'timestamp':   ['timestamp', 'time', 'bill_time', 'order_time', 'Timestamp', 'Time', 'DateTime'],
+            'invoice_no':  ['invoice_no', 'invoice', 'bill_no', 'order_no', 'Invoice No', 'Bill No', 'Invoice Number'],
+            'item_name':   ['item_name', 'item', 'product', 'dish', 'menu_item', 'Item Name', 'Item', 'Product Name'],
+            'price':       ['price', 'unit_price', 'rate', 'Price', 'Unit Price', 'Rate'],
+            'qty':         ['qty', 'quantity', 'units', 'Qty', 'Quantity', 'Units'],
+            'final_total': ['final_total', 'total', 'amount', 'net_amount', 'Final Total', 'Total', 'Amount', 'Net Amount'],
+            'category':    ['category', 'dept', 'department', 'group', 'Category', 'Department', 'Group'],
+        }
+
+        # Build rename mapping
+        cols_lower = {c.lower().strip(): c for c in raw_upload.columns}
+        rename = {}
+        missing = []
+        for std, variants in COL_MAP.items():
+            found = False
+            for v in variants:
+                if v.lower().strip() in cols_lower:
+                    rename[cols_lower[v.lower().strip()]] = std
+                    found = True
+                    break
+            if not found:
+                missing.append(std)
+
+        if missing:
+            st.error(
+                f"⚠️ Could not find columns for: **{', '.join(missing)}**. "
+                f"Your file has: `{list(raw_upload.columns)}`. "
+                "Please rename them to match the expected format above."
+            )
+            st.stop()
+
+        upload_df = raw_upload.rename(columns=rename)[list(COL_MAP.keys())].copy()
+
+        # ── CLEAN & VALIDATE ──
+        upload_df['sale_date']   = pd.to_datetime(upload_df['sale_date'],   errors='coerce').dt.date
+        upload_df['timestamp']   = pd.to_datetime(upload_df['timestamp'],   errors='coerce')
+        upload_df['final_total'] = pd.to_numeric(upload_df['final_total'],  errors='coerce').fillna(0).astype(int)
+        upload_df['qty']         = pd.to_numeric(upload_df['qty'],          errors='coerce').fillna(0).astype(int)
+        upload_df['price']       = pd.to_numeric(upload_df['price'],        errors='coerce').fillna(0).astype(int)
+        upload_df['invoice_no']  = upload_df['invoice_no'].astype(str).str.strip()
+        upload_df['item_name']   = upload_df['item_name'].astype(str).str.strip()
+        upload_df['category']    = upload_df['category'].astype(str).str.strip()
+
+        bad_rows = upload_df[upload_df['sale_date'].isna() | upload_df['timestamp'].isna()]
+        if not bad_rows.empty:
+            st.warning(f"⚠️ {len(bad_rows)} rows have unparseable dates and will be skipped.")
+            upload_df = upload_df.dropna(subset=['sale_date', 'timestamp'])
+
+        # ── DUPLICATE DETECTION ──
+        # Check which (timestamp, invoice_no, item_name) combos already exist in DB
+        existing = RAW[['timestamp','invoice_no','item_name']].copy()
+        existing['timestamp'] = existing['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
+        existing['_key'] = existing['timestamp'].astype(str) + '|' + existing['invoice_no'].astype(str) + '|' + existing['item_name']
+
+        upload_df['_key'] = upload_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S') + '|' + upload_df['invoice_no'] + '|' + upload_df['item_name']
+        new_rows   = upload_df[~upload_df['_key'].isin(existing['_key'])].drop(columns=['_key'])
+        dupes      = len(upload_df) - len(new_rows)
+
+        # ── SUMMARY BEFORE INSERT ──
+        st.markdown("---")
+        st.subheader("📊 Upload Summary")
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Rows in File",     f"{len(upload_df):,}")
+        s2.metric("Already in DB",    f"{dupes:,}",    help="These are skipped — no duplicates inserted")
+        s3.metric("New Rows to Add",  f"{len(new_rows):,}")
+
+        if not new_rows.empty:
+            date_min = new_rows['sale_date'].min()
+            date_max = new_rows['sale_date'].max()
+            st.info(f"📅 New data covers **{date_min}** → **{date_max}**")
+            st.dataframe(new_rows.head(20), use_container_width=True, hide_index=True)
+        else:
+            st.success("✅ All rows in this file already exist in the database. Nothing to insert.")
+            st.stop()
+
+        # ── CONFIRM & INSERT ──
+        st.markdown("---")
+        st.warning(
+            f"You're about to insert **{len(new_rows):,} new rows** into the database. "
+            "This cannot be undone from the dashboard. Duplicates are already excluded."
+        )
+
+        col_btn, col_cancel = st.columns([1, 4])
+        confirm = col_btn.button("✅ Confirm & Insert", type="primary")
+
+        if confirm:
+            try:
+                import sqlalchemy
+
+                # Get engine from the st.connection internals
+                engine = db._instance.engine
+
+                insert_rows = new_rows[['sale_date','timestamp','invoice_no',
+                                        'item_name','price','qty','final_total','category']].copy()
+                insert_rows['timestamp'] = insert_rows['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
+
+                with engine.begin() as conn:
+                    insert_rows.to_sql(
+                        'steamio_historical_sales',
+                        con=conn,
+                        if_exists='append',
+                        index=False,
+                        method='multi'
+                    )
+
+                st.success(f"🎉 Successfully inserted **{len(new_rows):,} rows**! "
+                           "Dashboard will refresh in ~2 minutes. "
+                           "You can also press **R** to force-refresh now.")
+                st.cache_data.clear()
+                st.balloons()
+
+            except Exception as e:
+                st.error(f"Insert failed: {e}")
