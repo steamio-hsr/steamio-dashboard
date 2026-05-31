@@ -1291,6 +1291,13 @@ The dashboard will automatically map columns, skip any rows already in the datab
                     raw_conn = engine.raw_connection()
                     try:
                         cur = raw_conn.cursor()
+                        # Reset sequence to current max id so auto-generated ids don't clash
+                        cur.execute("""
+                            SELECT setval(
+                                pg_get_serial_sequence('steamio_historical_sales', 'id'),
+                                (SELECT MAX(id) FROM steamio_historical_sales)
+                            )
+                        """)
                         execute_values(
                             cur,
                             """INSERT INTO steamio_historical_sales
