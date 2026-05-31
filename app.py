@@ -1213,23 +1213,38 @@ The dashboard will automatically map columns, skip any rows already in the datab
             st.warning(f"⚠️ {len(bad_rows)} rows have unparseable dates and will be skipped.")
             upload_df = upload_df.dropna(subset=['sale_date', 'timestamp'])
 
-        # ── DUPLICATE DETECTION ──
-        # Check which (timestamp, invoice_no, item_name) combos already exist in DB
-        existing = RAW[['timestamp','invoice_no','item_name']].copy()
-        existing['timestamp'] = existing['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
-        existing['_key'] = existing['timestamp'].astype(str) + '|' + existing['invoice_no'].astype(str) + '|' + existing['item_name']
+        # ── DUPLICATE DETECTION — targeted DB query for upload date range only ──
+        with st.spinner("Checking for duplicates in the database…"):
+            u_min = str(upload_df['sale_date'].min())
+            u_max = str(upload_df['sale_date'].max())
+            existing_db = db.query(
+                f"SELECT invoice_no::text, item_name, "
+                f"to_char(timestamp, 'YYYY-MM-DD HH24:MI:SS') AS ts "
+                f"FROM steamio_historical_sales "
+                f"WHERE sale_date BETWEEN '{u_min}' AND '{u_max}';",
+                ttl=0
+            )
+            existing_keys = set(
+                existing_db['ts'].astype(str) + '|' +
+                existing_db['invoice_no'].astype(str) + '|' +
+                existing_db['item_name']
+            )
 
-        upload_df['_key'] = upload_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S') + '|' + upload_df['invoice_no'] + '|' + upload_df['item_name']
-        new_rows   = upload_df[~upload_df['_key'].isin(existing['_key'])].drop(columns=['_key'])
-        dupes      = len(upload_df) - len(new_rows)
+        upload_df['_key'] = (
+            upload_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S') + '|' +
+            upload_df['invoice_no'] + '|' +
+            upload_df['item_name']
+        )
+        new_rows = upload_df[~upload_df['_key'].isin(existing_keys)].drop(columns=['_key'])
+        dupes    = len(upload_df) - len(new_rows)
 
         # ── SUMMARY BEFORE INSERT ──
         st.markdown("---")
         st.subheader("📊 Upload Summary")
         s1, s2, s3 = st.columns(3)
-        s1.metric("Rows in File",     f"{len(upload_df):,}")
-        s2.metric("Already in DB",    f"{dupes:,}",    help="These are skipped — no duplicates inserted")
-        s3.metric("New Rows to Add",  f"{len(new_rows):,}")
+        s1.metric("Rows in File",    f"{len(upload_df):,}")
+        s2.metric("Already in DB",   f"{dupes:,}",   help="Skipped — already exist for this date range")
+        s3.metric("New Rows to Add", f"{len(new_rows):,}")
 
         if not new_rows.empty:
             date_min = new_rows['sale_date'].min()
@@ -1240,39 +1255,60 @@ The dashboard will automatically map columns, skip any rows already in the datab
             st.success("✅ All rows in this file already exist in the database. Nothing to insert.")
             st.stop()
 
-        # ── CONFIRM & INSERT ──
+        # ── CONFIRM & BULK INSERT ──
         st.markdown("---")
         st.warning(
             f"You're about to insert **{len(new_rows):,} new rows** into the database. "
-            "This cannot be undone from the dashboard. Duplicates are already excluded."
+            "Duplicates are already excluded."
         )
 
-        col_btn, col_cancel = st.columns([1, 4])
-        confirm = col_btn.button("✅ Confirm & Insert", type="primary")
+        confirm = st.button("✅ Confirm & Insert", type="primary")
 
         if confirm:
             try:
-                import sqlalchemy
-
-                # Get engine from the st.connection internals
-                engine = db._instance.engine
+                from psycopg2.extras import execute_values
 
                 insert_rows = new_rows[['sale_date','timestamp','invoice_no',
                                         'item_name','price','qty','final_total','category']].copy()
-                insert_rows['timestamp'] = insert_rows['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
 
-                with engine.begin() as conn:
-                    insert_rows.to_sql(
-                        'steamio_historical_sales',
-                        con=conn,
-                        if_exists='append',
-                        index=False,
-                        method='multi'
+                tuples = [
+                    (
+                        str(r.sale_date),
+                        r.timestamp.strftime('%Y-%m-%d %H:%M:%S'),
+                        str(r.invoice_no),
+                        str(r.item_name),
+                        int(r.price),
+                        int(r.qty),
+                        int(r.final_total),
+                        str(r.category),
                     )
+                    for r in insert_rows.itertuples(index=False)
+                ]
 
-                st.success(f"🎉 Successfully inserted **{len(new_rows):,} rows**! "
-                           "Dashboard will refresh in ~2 minutes. "
-                           "You can also press **R** to force-refresh now.")
+                engine = db._instance.engine
+
+                with st.spinner(f"Inserting {len(tuples):,} rows… please wait"):
+                    raw_conn = engine.raw_connection()
+                    try:
+                        cur = raw_conn.cursor()
+                        execute_values(
+                            cur,
+                            """INSERT INTO steamio_historical_sales
+                               (sale_date, timestamp, invoice_no, item_name,
+                                price, qty, final_total, category)
+                               VALUES %s""",
+                            tuples,
+                            page_size=500
+                        )
+                        raw_conn.commit()
+                    finally:
+                        cur.close()
+                        raw_conn.close()
+
+                st.success(
+                    f"🎉 Successfully inserted **{len(tuples):,} rows**! "
+                    "Press **R** to refresh the dashboard now, or wait ~2 minutes for auto-refresh."
+                )
                 st.cache_data.clear()
                 st.balloons()
 
