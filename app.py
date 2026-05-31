@@ -281,27 +281,103 @@ if tab == "🏆 Executive Performance Cockpit":
         st.plotly_chart(fig2, use_container_width=True)
 
     elif view == "Weekly":
+        from plotly.subplots import make_subplots
         t = df.groupby('Week_Label').agg(rev=('final_total','sum'),
                                           bills=('invoice_no','nunique')).reset_index()
         t = t.sort_values('Week_Label', key=lambda s: week_sort_key(s, df))
-        fig = px.line(t, x='Week_Label', y='rev', markers=True,
-                      title="Weekly Revenue (₹)", color_discrete_sequence=['#10b981'])
-        fig.update_xaxes(title="Week Starting"); fig.update_yaxes(tickformat=',d')
+        t['rev_pct']   = t['rev'].pct_change() * 100
+        t['bills_pct'] = t['bills'].pct_change() * 100
+
+        # Revenue + WoW % combo
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_trace(go.Bar(
+            x=t['Week_Label'], y=t['rev'], name='Revenue (₹)',
+            marker_color='#10b981',
+            text=[f"₹{int(v):,}" for v in t['rev']],
+            textposition='outside', textfont_size=11
+        ), secondary_y=False)
+        fig.add_trace(go.Scatter(
+            x=t['Week_Label'], y=t['rev_pct'], name='WoW Change %',
+            mode='lines+markers+text', line=dict(color='#f59e0b', width=2),
+            marker=dict(size=8),
+            text=[f"{v:+.1f}%" if pd.notna(v) else "" for v in t['rev_pct']],
+            textposition='top center',
+            textfont=dict(color='#f59e0b', size=11)
+        ), secondary_y=True)
+        fig.update_layout(title="Weekly Revenue (₹) + WoW Growth %",
+                          xaxis_title="Week Starting", legend=dict(orientation='h', y=1.12))
+        fig.update_yaxes(title_text="Revenue (₹)", tickformat=',d', secondary_y=False)
+        fig.update_yaxes(title_text="WoW Change %", ticksuffix='%', secondary_y=True)
         st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(t, x='Week_Label', y='bills',
-                      title="Weekly Bills", color_discrete_sequence=['#3b82f6'])
-        fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d')
+
+        # Bills + WoW % combo
+        fig2 = make_subplots(specs=[[{"secondary_y": True}]])
+        fig2.add_trace(go.Bar(
+            x=t['Week_Label'], y=t['bills'], name='Bills',
+            marker_color='#3b82f6',
+            text=[f"{int(v):,}" for v in t['bills']],
+            textposition='outside', textfont_size=11
+        ), secondary_y=False)
+        fig2.add_trace(go.Scatter(
+            x=t['Week_Label'], y=t['bills_pct'], name='WoW Bills Change %',
+            mode='lines+markers+text', line=dict(color='#ef4444', width=2),
+            marker=dict(size=8),
+            text=[f"{v:+.1f}%" if pd.notna(v) else "" for v in t['bills_pct']],
+            textposition='top center', textfont=dict(color='#ef4444', size=11)
+        ), secondary_y=True)
+        fig2.update_layout(title="Weekly Bills (Footfall) + WoW Change %",
+                           xaxis_title="Week Starting", legend=dict(orientation='h', y=1.12))
+        fig2.update_yaxes(title_text="Bills", tickformat=',d', secondary_y=False)
+        fig2.update_yaxes(title_text="WoW Change %", ticksuffix='%', secondary_y=True)
         st.plotly_chart(fig2, use_container_width=True)
 
     else:
+        from plotly.subplots import make_subplots
         t = df.groupby('YearMonth').agg(rev=('final_total','sum'),
                                          bills=('invoice_no','nunique')).reset_index()
-        fig = px.bar(t, x='YearMonth', y='rev', title="Monthly Revenue (₹)",
-                     color_discrete_sequence=['#10b981'])
-        fig.update_yaxes(tickformat=',d')
+        t['rev_pct']   = t['rev'].pct_change() * 100
+        t['bills_pct'] = t['bills'].pct_change() * 100
+
+        # Monthly Revenue + MoM % combo
+        fig = make_subplots(specs=[[{"secondary_y": True}]])
+        fig.add_trace(go.Bar(
+            x=t['YearMonth'], y=t['rev'], name='Revenue (₹)',
+            marker_color='#10b981',
+            text=[f"₹{int(v):,}" for v in t['rev']],
+            textposition='outside', textfont_size=12
+        ), secondary_y=False)
+        fig.add_trace(go.Scatter(
+            x=t['YearMonth'], y=t['rev_pct'], name='MoM Change %',
+            mode='lines+markers+text', line=dict(color='#f59e0b', width=2),
+            marker=dict(size=9),
+            text=[f"{v:+.1f}%" if pd.notna(v) else "" for v in t['rev_pct']],
+            textposition='top center', textfont=dict(color='#f59e0b', size=12)
+        ), secondary_y=True)
+        fig.update_layout(title="Monthly Revenue (₹) + MoM Growth %",
+                          legend=dict(orientation='h', y=1.12))
+        fig.update_yaxes(title_text="Revenue (₹)", tickformat=',d', secondary_y=False)
+        fig.update_yaxes(title_text="MoM Change %", ticksuffix='%', secondary_y=True)
         st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.line(t, x='YearMonth', y='bills', markers=True,
-                       title="Monthly Bills", color_discrete_sequence=['#3b82f6'])
+
+        # Monthly Bills + MoM % combo
+        fig2 = make_subplots(specs=[[{"secondary_y": True}]])
+        fig2.add_trace(go.Bar(
+            x=t['YearMonth'], y=t['bills'], name='Bills',
+            marker_color='#3b82f6',
+            text=[f"{int(v):,}" for v in t['bills']],
+            textposition='outside', textfont_size=12
+        ), secondary_y=False)
+        fig2.add_trace(go.Scatter(
+            x=t['YearMonth'], y=t['bills_pct'], name='MoM Bills Change %',
+            mode='lines+markers+text', line=dict(color='#ef4444', width=2),
+            marker=dict(size=9),
+            text=[f"{v:+.1f}%" if pd.notna(v) else "" for v in t['bills_pct']],
+            textposition='top center', textfont=dict(color='#ef4444', size=12)
+        ), secondary_y=True)
+        fig2.update_layout(title="Monthly Bills (Footfall) + MoM Change %",
+                           legend=dict(orientation='h', y=1.12))
+        fig2.update_yaxes(title_text="Bills", tickformat=',d', secondary_y=False)
+        fig2.update_yaxes(title_text="MoM Change %", ticksuffix='%', secondary_y=True)
         st.plotly_chart(fig2, use_container_width=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -430,15 +506,20 @@ elif tab == "📊 Sales Intelligence Hub":
     # D. TOP SELLERS TABLE WITH TOTAL ROW
     st.markdown("---")
     st.subheader("D. Top Selling Items — All Menu")
+    st.caption("% of Total Revenue = this item's share of ALL revenue in the selected period.")
+    all_rev = int(df['final_total'].sum())
     top = df.groupby(['item_name','category']).agg(
         Qty=('qty','sum'), Revenue=('final_total','sum')
-    ).reset_index().sort_values('Qty', ascending=False).head(20)
-    total_row = pd.DataFrame([{'item_name':'TOTAL','category':'—',
+    ).reset_index().sort_values('Revenue', ascending=False).head(20)
+    top['Rev %'] = (top['Revenue'] / all_rev * 100).round(2)
+    total_row = pd.DataFrame([{'item_name':'TOTAL (top 20)','category':'—',
                                 'Qty': int(top['Qty'].sum()),
-                                'Revenue': int(top['Revenue'].sum())}])
+                                'Revenue': int(top['Revenue'].sum()),
+                                'Rev %': round(top['Revenue'].sum() / all_rev * 100, 2)}])
     top_display = pd.concat([top, total_row], ignore_index=True)
-    top_display.columns = ['Item Name','Category','Total Plates','Total Revenue (₹)']
+    top_display.columns = ['Item Name','Category','Total Plates','Total Revenue (₹)','% of Total Rev']
     top_display['Total Revenue (₹)'] = top_display['Total Revenue (₹)'].apply(lambda x: f"₹{x:,}")
+    top_display['% of Total Rev']    = top_display['% of Total Rev'].apply(lambda x: f"{x:.2f}%")
     st.dataframe(top_display, use_container_width=True, hide_index=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -536,14 +617,18 @@ elif tab == "🥟 Dimsum Segment Hub":
 
     fig = px.bar(d_agg, x='qty', y='item_name', orientation='h',
                  title="Plates Sold per Dimsum Item",
-                 color='qty', color_continuous_scale='Purples')
+                 color='qty', color_continuous_scale='Purples',
+                 text='qty')
+    fig.update_traces(texttemplate='%{text:,}', textposition='outside')
     fig.update_layout(yaxis={'categoryorder':'total ascending'})
     st.plotly_chart(fig, use_container_width=True)
 
     fig2 = px.bar(d_agg.sort_values('revenue',ascending=False),
                   x='revenue', y='item_name', orientation='h',
                   title="Revenue per Dimsum Item (₹)",
-                  color='revenue', color_continuous_scale='Greens')
+                  color='revenue', color_continuous_scale='Greens',
+                  text='revenue')
+    fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
     fig2.update_layout(yaxis={'categoryorder':'total ascending'})
     fig2.update_xaxes(tickformat=',d')
     st.plotly_chart(fig2, use_container_width=True)
@@ -567,9 +652,11 @@ elif tab == "🥟 Dimsum Segment Hub":
         fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
     else:
         t = dim.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
-        fig = px.bar(t, x='YearMonth', y='qty', title="Monthly Dimsum Plates", color_discrete_sequence=['#8b5cf6'])
+        fig = px.bar(t, x='YearMonth', y='qty', title="Monthly Dimsum Plates", color_discrete_sequence=['#8b5cf6'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Dimsum Revenue (₹)", color_discrete_sequence=['#6d28d9'])
+        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Dimsum Revenue (₹)", color_discrete_sequence=['#6d28d9'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
 
     # RANK CHANGES
@@ -608,15 +695,19 @@ elif tab == "🥟 Dimsum Segment Hub":
     elif iv == "Weekly":
         it = idf.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         it = it.sort_values('Week_Label', key=lambda s: week_sort_key(s, idf))
-        fig = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {sel}", color_discrete_sequence=['#8b5cf6'])
+        fig = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {sel}", color_discrete_sequence=['#8b5cf6'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_xaxes(title="Week Starting"); fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel}", color_discrete_sequence=['#6d28d9'])
+        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel}", color_discrete_sequence=['#6d28d9'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
     else:
         it = idf.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
-        fig = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {sel}", color_discrete_sequence=['#8b5cf6'])
+        fig = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {sel}", color_discrete_sequence=['#8b5cf6'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel}", color_discrete_sequence=['#6d28d9'])
+        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel}", color_discrete_sequence=['#6d28d9'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -656,14 +747,16 @@ elif tab == "🍣 Sushi Segment Hub":
 
     fig = px.bar(s_agg, x='qty', y=name_col, orientation='h',
                  title=f"Plates Sold — {'Grouped' if use_group else 'Exact SKU'}",
-                 color='qty', color_continuous_scale='Pinkyl')
+                 color='qty', color_continuous_scale='Pinkyl', text='qty')
+    fig.update_traces(texttemplate='%{text:,}', textposition='outside')
     fig.update_layout(yaxis={'categoryorder':'total ascending'})
     st.plotly_chart(fig, use_container_width=True)
 
     fig2 = px.bar(s_agg.sort_values('revenue',ascending=False),
                   x='revenue', y=name_col, orientation='h',
                   title=f"Revenue (₹) — {'Grouped' if use_group else 'Exact SKU'}",
-                  color='revenue', color_continuous_scale='RdPu')
+                  color='revenue', color_continuous_scale='RdPu', text='revenue')
+    fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
     fig2.update_layout(yaxis={'categoryorder':'total ascending'})
     fig2.update_xaxes(tickformat=',d')
     st.plotly_chart(fig2, use_container_width=True)
@@ -686,9 +779,11 @@ elif tab == "🍣 Sushi Segment Hub":
         fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
     else:
         t = sus.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
-        fig = px.bar(t, x='YearMonth', y='qty', title="Monthly Sushi Plates", color_discrete_sequence=['#ec4899'])
+        fig = px.bar(t, x='YearMonth', y='qty', title="Monthly Sushi Plates", color_discrete_sequence=['#ec4899'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Sushi Revenue (₹)", color_discrete_sequence=['#be185d'])
+        fig2 = px.bar(t, x='YearMonth', y='revenue', title="Monthly Sushi Revenue (₹)", color_discrete_sequence=['#be185d'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
 
     # RANK TREND
@@ -732,15 +827,19 @@ elif tab == "🍣 Sushi Segment Hub":
     elif iv2 == "Weekly":
         it = idf.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         it = it.sort_values('Week_Label', key=lambda s: week_sort_key(s, idf))
-        fig = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {sel}", color_discrete_sequence=['#ec4899'])
+        fig = px.bar(it, x='Week_Label', y='qty', title=f"Weekly Plates — {sel}", color_discrete_sequence=['#ec4899'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_xaxes(title="Week Starting"); fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel}", color_discrete_sequence=['#be185d'])
+        fig2 = px.bar(it, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel}", color_discrete_sequence=['#be185d'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
     else:
         it = idf.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
-        fig = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {sel}", color_discrete_sequence=['#ec4899'])
+        fig = px.bar(it, x='YearMonth', y='qty', title=f"Monthly Plates — {sel}", color_discrete_sequence=['#ec4899'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel}", color_discrete_sequence=['#be185d'])
+        fig2 = px.bar(it, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel}", color_discrete_sequence=['#be185d'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -806,15 +905,19 @@ elif tab == "🔍 SKU Intelligence Explorer":
     elif iv3 == "Weekly":
         t = idf.groupby('Week_Label').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
         t = t.sort_values('Week_Label', key=lambda s: week_sort_key(s, idf))
-        fig = px.bar(t, x='Week_Label', y='qty', title=f"Weekly Plates — {sel_item}", color_discrete_sequence=['#f59e0b'])
+        fig = px.bar(t, x='Week_Label', y='qty', title=f"Weekly Plates — {sel_item}", color_discrete_sequence=['#f59e0b'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_xaxes(title="Week Starting"); fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(t, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel_item}", color_discrete_sequence=['#d97706'])
+        fig2 = px.bar(t, x='Week_Label', y='revenue', title=f"Weekly Revenue — {sel_item}", color_discrete_sequence=['#d97706'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_xaxes(title="Week Starting"); fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
     else:
         t = idf.groupby('YearMonth').agg(qty=('qty','sum'), revenue=('final_total','sum')).reset_index()
-        fig = px.bar(t, x='YearMonth', y='qty', title=f"Monthly Plates — {sel_item}", color_discrete_sequence=['#f59e0b'])
+        fig = px.bar(t, x='YearMonth', y='qty', title=f"Monthly Plates — {sel_item}", color_discrete_sequence=['#f59e0b'], text='qty')
+        fig.update_traces(texttemplate='%{text:,}', textposition='outside')
         fig.update_yaxes(tickformat=',d'); st.plotly_chart(fig, use_container_width=True)
-        fig2 = px.bar(t, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel_item}", color_discrete_sequence=['#d97706'])
+        fig2 = px.bar(t, x='YearMonth', y='revenue', title=f"Monthly Revenue — {sel_item}", color_discrete_sequence=['#d97706'], text='revenue')
+        fig2.update_traces(texttemplate='₹%{text:,}', textposition='outside')
         fig2.update_yaxes(tickformat=',d'); st.plotly_chart(fig2, use_container_width=True)
 
     st.subheader("🕐 Hourly Sales Pattern")
