@@ -3,7 +3,11 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from itertools import combinations
+from datetime import date, timedelta
 import re
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 
 st.set_page_config(page_title="Steamio Intelligence Hub", layout="wide", initial_sidebar_state="expanded")
 
@@ -41,6 +45,52 @@ if RAW.empty:
     st.info("No data found in database.")
     st.stop()
 
+# ── UPI TABLE INIT & LOAD ─────────────────────────────────────────────────────
+try:
+    _raw = db._instance.engine.raw_connection()
+    try:
+        _cur = _raw.cursor()
+        _cur.execute("""
+            CREATE TABLE IF NOT EXISTS steamio_upi_transactions (
+                id SERIAL PRIMARY KEY,
+                transaction_date DATE NOT NULL,
+                transaction_time TIME,
+                terminal_id VARCHAR(30),
+                transaction_state VARCHAR(30),
+                amount INTEGER,
+                payer_name VARCHAR(500),
+                time_slot VARCHAR(60),
+                stall_place VARCHAR(100),
+                day_of_week VARCHAR(20),
+                time_slot_number INTEGER,
+                week_start DATE
+            )
+        """)
+        _raw.commit()
+    finally:
+        _cur.close()
+        _raw.close()
+except Exception:
+    pass
+
+@st.cache_data(ttl=120)
+def load_upi_data():
+    try:
+        u = db.query(
+            "SELECT * FROM steamio_upi_transactions WHERE transaction_state='SaleSuccess' ORDER BY transaction_date DESC",
+            ttl="2m"
+        )
+        if u.empty:
+            return pd.DataFrame()
+        u['transaction_date'] = pd.to_datetime(u['transaction_date'])
+        u['amount'] = pd.to_numeric(u['amount'], errors='coerce').fillna(0).astype(int)
+        u['payer_name'] = u['payer_name'].astype(str).str.strip()
+        return u
+    except Exception:
+        return pd.DataFrame()
+
+UPI_RAW = load_upi_data()
+
 # ── SIDEBAR ────────────────────────────────────────────────────────────────────
 st.sidebar.title("🍱 Steamio Engine v2.0")
 st.sidebar.write("HSR Layout, Bangalore | Pure Veg Gourmet Asian")
@@ -60,6 +110,7 @@ df = RAW[(RAW['sale_date'] >= d_from) & (RAW['sale_date'] <= d_to)].copy()
 st.sidebar.markdown("---")
 tab = st.sidebar.radio("Select Dashboard", [
     "🏆 Executive Performance Cockpit",
+    "📋 Performance Report",
     "📊 Sales Intelligence Hub",
     "⏰ Time & Demand Patterns",
     "🥟 Dimsum Segment Hub",
@@ -68,6 +119,7 @@ tab = st.sidebar.radio("Select Dashboard", [
     "📦 Central Kitchen Planner",
     "🏥 Operations Health Monitor",
     "💡 Insights & Recommendations",
+    "👥 Customer Retention",
     "⬆️ Upload New Data"
 ])
 
@@ -434,13 +486,18 @@ elif tab == "📊 Sales Intelligence Hub":
     ).reset_index()
     me['avg_price'] = (me['total_rev'] / me['total_qty']).round(0)
 
-    qty_med   = me['total_qty'].median()
-    price_med = me['avg_price'].median()
+    # Kasavana & Smith method:
+    # Popularity threshold = 70% of equal share (if N items split total qty equally, each gets total/N)
+    n_items = len(me)
+    total_qty_all = me['total_qty'].sum()
+    pop_threshold = 0.70 * (total_qty_all / n_items) if n_items > 0 else 0
+    # Profitability threshold = weighted average selling price across all items
+    price_threshold = (me['total_rev'].sum() / me['total_qty'].sum()) if me['total_qty'].sum() > 0 else 0
 
     def classify(row):
-        hi_vol = row['total_qty']  >= qty_med
-        hi_pri = row['avg_price']  >= price_med
-        if hi_vol and hi_pri:   return 'Stars ⭐'
+        hi_vol = row['total_qty'] >= pop_threshold
+        hi_pri = row['avg_price'] >= price_threshold
+        if hi_vol and hi_pri:     return 'Stars ⭐'
         if hi_vol and not hi_pri: return 'Workhorses 🐎'
         if not hi_vol and hi_pri: return 'Puzzles 🧩'
         return 'Dogs 🐕'
@@ -457,17 +514,17 @@ elif tab == "📊 Sales Intelligence Hub":
                                  'total_rev':True,'avg_price':True},
                      title="Menu Engineering Matrix (Volume × Avg Selling Price)",
                      labels={'total_qty':'Total Plates Sold','avg_price':'Avg Selling Price (₹)'})
-    fig.add_vline(x=qty_med,   line_dash='dash', line_color='gray', opacity=0.5)
-    fig.add_hline(y=price_med, line_dash='dash', line_color='gray', opacity=0.5)
-    fig.add_annotation(x=qty_med*1.05, y=price_med*1.05,
-                       text=f"Median qty={int(qty_med)} | Median price=₹{int(price_med)}",
+    fig.add_vline(x=pop_threshold, line_dash='dash', line_color='gray', opacity=0.5)
+    fig.add_hline(y=price_threshold, line_dash='dash', line_color='gray', opacity=0.5)
+    fig.add_annotation(x=pop_threshold*1.05, y=price_threshold*1.05,
+                       text=f"Popularity threshold={int(pop_threshold)} plates | Avg price=₹{int(price_threshold)}",
                        showarrow=False, font_size=11, opacity=0.7)
     st.plotly_chart(fig, use_container_width=True)
 
-    st.info("📌 **Adding food cost** unlocks true margin-based quadrants. "
-            "To do this, create a `food_cost_pct` column in your database "
-            "(e.g. Chilli Cream Cheese = 32%). I can then replace 'Avg Price' with "
-            "'Gross Margin %' on the Y-axis for precise Stars/Dogs classification.")
+    st.info("📌 Popularity threshold = **70% of equal share** (classic Kasavana & Smith). "
+            "An item needs to sell at least 70% of what it would if volume were evenly split — "
+            "so rare items that sell 1–2 times won't falsely appear as 'Workhorses'. "
+            "Adding food cost data would upgrade the Y-axis from selling price to true margin.")
 
     for q in ['Stars ⭐','Workhorses 🐎','Puzzles 🧩','Dogs 🐕']:
         items = me[me['Quadrant']==q][['item_name','category','total_qty','avg_price']].copy()
@@ -521,6 +578,29 @@ elif tab == "📊 Sales Intelligence Hub":
     top_display['Total Revenue (₹)'] = top_display['Total Revenue (₹)'].apply(lambda x: f"₹{x:,}")
     top_display['% of Total Rev']    = top_display['% of Total Rev'].apply(lambda x: f"{x:.2f}%")
     st.dataframe(top_display, use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.subheader("E. Top Selling Items — By Number of Orders (Plates Sold)")
+    st.caption("Ranked by plates sold, not revenue. A cheap item ordered 500 times ranks above an expensive item ordered 50 times.")
+    all_plates = int(df['qty'].sum())
+    top_ord = df.groupby(['item_name','category']).agg(
+        Plates=('qty','sum'), Revenue=('final_total','sum')
+    ).reset_index().sort_values('Plates', ascending=False).head(20)
+    top_ord['Order %'] = (top_ord['Plates'] / all_plates * 100).round(2)
+    top_ord['Avg Price (₹)'] = (top_ord['Revenue'] / top_ord['Plates']).round(0).astype(int)
+    tot_ord = pd.DataFrame([{'item_name':'TOTAL (top 20)','category':'—',
+                              'Plates': int(top_ord['Plates'].sum()),
+                              'Revenue': int(top_ord['Revenue'].sum()),
+                              'Order %': round(top_ord['Plates'].sum() / all_plates * 100, 2),
+                              'Avg Price (₹)': 0}])
+    top_ord_disp = pd.concat([top_ord, tot_ord], ignore_index=True)
+    top_ord_disp.columns = ['Item Name','Category','Plates Sold','Revenue (₹)','% of Total Plates','Avg Price (₹)']
+    top_ord_disp['Revenue (₹)'] = top_ord_disp['Revenue (₹)'].apply(lambda x: f"₹{x:,}")
+    top_ord_disp['% of Total Plates'] = top_ord_disp['% of Total Plates'].apply(lambda x: f"{x:.2f}%")
+    top_ord_disp.loc[top_ord_disp['Item Name']=='TOTAL (top 20)','Avg Price (₹)'] = '—'
+    top_ord_disp['Avg Price (₹)'] = top_ord_disp['Avg Price (₹)'].apply(
+        lambda x: f"₹{int(x):,}" if x != '—' else '—')
+    st.dataframe(top_ord_disp, use_container_width=True, hide_index=True)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TAB 3 — TIME & DEMAND PATTERNS
@@ -1208,7 +1288,356 @@ elif tab == "💡 Insights & Recommendations":
                "Add food cost data to unlock profitability-level recommendations.")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TAB 10 — UPLOAD NEW DATA
+# TAB 11 — PERFORMANCE REPORT
+# ─────────────────────────────────────────────────────────────────────────────
+elif tab == "📋 Performance Report":
+    st.title("📋 Performance Report")
+    st.caption("Daily, weekly, and monthly operating summary — top sellers, revenue, orders, and UPI reconciliation.")
+
+    period = st.radio("Report Period", ["Daily", "Weekly", "Monthly"], horizontal=True, key="rpt_period")
+    st.markdown("---")
+
+    if period == "Daily":
+        sel_date = st.date_input("Select Date", value=max_date, min_value=min_date, max_value=max_date, key="rpt_date")
+        rdf = RAW[RAW['sale_date'] == pd.Timestamp(sel_date)].copy()
+        period_label = pd.Timestamp(sel_date).strftime('%A, %d %b %Y')
+        prev_date = sel_date - timedelta(days=1)
+        pdf = RAW[RAW['sale_date'] == pd.Timestamp(prev_date)].copy()
+        prev_label = prev_date.strftime('%d %b')
+        upi_filter = UPI_RAW[UPI_RAW['transaction_date'] == pd.Timestamp(sel_date)] if not UPI_RAW.empty else pd.DataFrame()
+        # Chart: hourly breakdown
+        c_df = rdf.groupby('hour').agg(revenue=('final_total','sum'), orders=('invoice_no','nunique')).reset_index()
+        c_df['label'] = c_df['hour'].apply(lambda h: f"{h:02d}:00")
+        c_x = 'label'; c_xtitle = 'Hour'
+
+    elif period == "Weekly":
+        avail_weeks = sorted(RAW[['Week_Label','Week_Start']].drop_duplicates()
+                             .set_index('Week_Label')['Week_Start'].items(),
+                             key=lambda x: x[1], reverse=True)
+        avail_week_labels = [w[0] for w in avail_weeks]
+        sel_week = st.selectbox("Select Week (starting Monday)", avail_week_labels, key="rpt_week")
+        rdf = RAW[RAW['Week_Label'] == sel_week].copy()
+        period_label = f"Week of {sel_week}"
+        wk_start = rdf['Week_Start'].iloc[0]
+        prev_wk_start = wk_start - timedelta(days=7)
+        prev_wk_label = prev_wk_start.strftime('%d %b %Y')
+        pdf = RAW[RAW['Week_Label'] == prev_wk_label].copy()
+        prev_label = f"week of {prev_wk_label}"
+        upi_filter = (UPI_RAW[(UPI_RAW['transaction_date'] >= wk_start) &
+                               (UPI_RAW['transaction_date'] < wk_start + timedelta(days=7))]
+                      if not UPI_RAW.empty else pd.DataFrame())
+        # Chart: daily breakdown
+        c_df = rdf.groupby('sale_date').agg(revenue=('final_total','sum'), orders=('invoice_no','nunique')).reset_index()
+        c_df['label'] = c_df['sale_date'].dt.strftime('%a %d %b')
+        c_x = 'label'; c_xtitle = 'Date'
+
+    else:
+        avail_months = sorted(RAW['YearMonth'].unique(), reverse=True)
+        sel_month = st.selectbox("Select Month", avail_months, key="rpt_month")
+        rdf = RAW[RAW['YearMonth'] == sel_month].copy()
+        period_label = sel_month
+        prev_m = str(pd.Period(sel_month) - 1)
+        pdf = RAW[RAW['YearMonth'] == prev_m].copy()
+        prev_label = prev_m
+        m_start = pd.Timestamp(rdf['sale_date'].min())
+        m_end   = pd.Timestamp(rdf['sale_date'].max())
+        upi_filter = (UPI_RAW[(UPI_RAW['transaction_date'] >= m_start) &
+                               (UPI_RAW['transaction_date'] <= m_end)]
+                      if not UPI_RAW.empty else pd.DataFrame())
+        # Chart: weekly breakdown
+        c_df = rdf.groupby('Week_Label').agg(revenue=('final_total','sum'), orders=('invoice_no','nunique')).reset_index()
+        c_df = c_df.sort_values('Week_Label', key=lambda s: week_sort_key(s, rdf))
+        c_df['label'] = c_df['Week_Label']
+        c_x = 'label'; c_xtitle = 'Week'
+
+    if rdf.empty:
+        st.warning(f"No Petpooja data found for {period_label}.")
+        st.stop()
+
+    # ── KPI BANNER ──
+    st.subheader(f"Summary — {period_label}")
+    rev       = int(rdf['final_total'].sum())
+    bills     = rdf['invoice_no'].nunique()
+    plates    = int(rdf['qty'].sum())
+    aov       = rev / bills if bills > 0 else 0
+    p_rev     = int(pdf['final_total'].sum()) if not pdf.empty else 0
+    p_bills   = pdf['invoice_no'].nunique() if not pdf.empty else 0
+    p_plates  = int(pdf['qty'].sum()) if not pdf.empty else 0
+    p_aov     = p_rev / p_bills if p_bills > 0 else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Revenue (Petpooja)", f"₹{rev:,}", f"vs ₹{p_rev:,} ({prev_label})" if p_rev else None)
+    k2.metric("Total Bills", f"{bills:,}", f"vs {p_bills:,}" if p_bills else None)
+    k3.metric("Plates Sold", f"{plates:,}", f"vs {p_plates:,}" if p_plates else None)
+    k4.metric("Avg Order Value", f"₹{aov:,.0f}", f"vs ₹{p_aov:,.0f}" if p_aov else None)
+
+    # ── UPI RECONCILIATION ──
+    st.markdown("---")
+    st.subheader("Revenue Reconciliation — Petpooja vs UPI Bank")
+    if upi_filter.empty:
+        st.info("No UPI data found for this period. Upload your HDFC Smart Vyapar CSV in **Upload New Data** to see reconciliation.")
+    else:
+        upi_rev = int(upi_filter['amount'].sum())
+        upi_txns = len(upi_filter)
+        diff = rev - upi_rev
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Petpooja Revenue", f"₹{rev:,}")
+        r2.metric("UPI Collected", f"₹{upi_rev:,}", f"{upi_txns} transactions")
+        if diff > 0:
+            r3.metric("Difference (Petpooja − UPI)", f"₹{diff:,}",
+                      "Positive = possible test/erroneous bills in Petpooja", delta_color="inverse")
+        elif diff < 0:
+            r3.metric("Difference (Petpooja − UPI)", f"₹{diff:,}",
+                      "Negative = cash/other payments not in UPI", delta_color="off")
+        else:
+            r3.metric("Difference", "₹0", "Perfectly balanced")
+        st.caption("Difference may also reflect partial cash payments, refunds, or timing gaps. "
+                   "Use this as a flag — investigate bills on days where difference > ₹2,000.")
+
+    # ── TOP SELLERS ──
+    st.markdown("---")
+    c_left, c_right = st.columns(2)
+
+    with c_left:
+        st.subheader("Top 10 Items by Revenue")
+        t_rev = rdf.groupby(['item_name','category']).agg(
+            Revenue=('final_total','sum'), Plates=('qty','sum')
+        ).reset_index().sort_values('Revenue', ascending=False).head(10)
+        t_rev['Rev %'] = (t_rev['Revenue'] / rev * 100).round(1)
+        t_rev_disp = t_rev[['item_name','category','Revenue','Rev %','Plates']].copy()
+        t_rev_disp.columns = ['Item','Category','Revenue (₹)','% of Period Rev','Plates']
+        t_rev_disp['Revenue (₹)'] = t_rev_disp['Revenue (₹)'].apply(lambda x: f"₹{x:,}")
+        t_rev_disp['% of Period Rev'] = t_rev_disp['% of Period Rev'].apply(lambda x: f"{x:.1f}%")
+        st.dataframe(t_rev_disp, use_container_width=True, hide_index=True)
+
+    with c_right:
+        st.subheader("Top 10 Items by Plates Sold")
+        t_plates = rdf.groupby(['item_name','category']).agg(
+            Plates=('qty','sum'), Revenue=('final_total','sum')
+        ).reset_index().sort_values('Plates', ascending=False).head(10)
+        t_plates['Plate %'] = (t_plates['Plates'] / plates * 100).round(1)
+        t_plates_disp = t_plates[['item_name','category','Plates','Plate %','Revenue']].copy()
+        t_plates_disp.columns = ['Item','Category','Plates','% of Total Plates','Revenue (₹)']
+        t_plates_disp['Revenue (₹)'] = t_plates_disp['Revenue (₹)'].apply(lambda x: f"₹{x:,}")
+        t_plates_disp['% of Total Plates'] = t_plates_disp['% of Total Plates'].apply(lambda x: f"{x:.1f}%")
+        st.dataframe(t_plates_disp, use_container_width=True, hide_index=True)
+
+    # ── CATEGORY BREAKDOWN ──
+    st.markdown("---")
+    st.subheader("Category Performance")
+    cat_rpt = rdf.groupby('category').agg(
+        Revenue=('final_total','sum'), Plates=('qty','sum'), Bills=('invoice_no','nunique')
+    ).reset_index().sort_values('Revenue', ascending=False)
+    cat_rpt['Rev %'] = (cat_rpt['Revenue'] / rev * 100).round(1)
+    cat_rpt['Plate %'] = (cat_rpt['Plates'] / plates * 100).round(1)
+    cat_rpt_disp = cat_rpt.copy()
+    cat_rpt_disp['Revenue'] = cat_rpt_disp['Revenue'].apply(lambda x: f"₹{x:,}")
+    cat_rpt_disp['Rev %'] = cat_rpt_disp['Rev %'].apply(lambda x: f"{x:.1f}%")
+    cat_rpt_disp['Plate %'] = cat_rpt_disp['Plate %'].apply(lambda x: f"{x:.1f}%")
+    cat_rpt_disp.columns = ['Category','Revenue (₹)','Plates','Bills','Rev %','Plate %']
+    st.dataframe(cat_rpt_disp, use_container_width=True, hide_index=True)
+
+    # ── REVENUE & ORDERS CHART ──
+    st.markdown("---")
+    st.subheader("Revenue & Orders Chart")
+    from plotly.subplots import make_subplots
+    fig_r = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_r.add_trace(go.Bar(
+        x=c_df['label'], y=c_df['revenue'], name='Revenue (₹)',
+        marker_color='#10b981',
+        text=[f"₹{int(v):,}" for v in c_df['revenue']],
+        textposition='outside', textfont_size=10
+    ), secondary_y=False)
+    fig_r.add_trace(go.Scatter(
+        x=c_df['label'], y=c_df['orders'], name='Bills',
+        mode='lines+markers+text', line=dict(color='#f59e0b', width=2),
+        marker=dict(size=8),
+        text=[str(int(v)) for v in c_df['orders']],
+        textposition='top center', textfont=dict(color='#f59e0b', size=10)
+    ), secondary_y=True)
+    fig_r.update_layout(title=f"{period} Revenue (₹) + Bills",
+                        xaxis_title=c_xtitle, legend=dict(orientation='h', y=1.1))
+    fig_r.update_yaxes(title_text="Revenue (₹)", tickformat=',d', secondary_y=False)
+    fig_r.update_yaxes(title_text="Bills", secondary_y=True)
+    st.plotly_chart(fig_r, use_container_width=True)
+
+    # ── EMAIL REPORT ──
+    st.markdown("---")
+    st.subheader("Send This Report by Email")
+    with st.expander("Configure & Send Email Report", expanded=False):
+        e1, e2 = st.columns(2)
+        smtp_host = e1.text_input("SMTP Host", value="smtp.gmail.com", key="smtp_host")
+        smtp_port = e2.number_input("SMTP Port", value=587, step=1, key="smtp_port")
+        e3, e4 = st.columns(2)
+        smtp_user = e3.text_input("From Email (your Gmail)", key="smtp_user")
+        smtp_pass = e4.text_input("App Password", type="password", key="smtp_pass",
+                                  help="Gmail: Settings → Security → App Passwords → create one for 'Mail'")
+        to_email = st.text_input("Send To (comma-separated)", key="smtp_to")
+
+        if st.button("Send Report", key="send_email"):
+            if not all([smtp_host, smtp_user, smtp_pass, to_email]):
+                st.error("Please fill in all email fields.")
+            else:
+                # Build HTML report
+                top5_rev_rows = "".join(
+                    f"<tr><td>{r['item_name']}</td><td>₹{int(r['Revenue']):,}</td><td>{r['Rev %']:.1f}%</td></tr>"
+                    for _, r in t_rev.head(5).iterrows()
+                )
+                top5_plates_rows = "".join(
+                    f"<tr><td>{r['item_name']}</td><td>{int(r['Plates']):,}</td><td>{r['Plate %']:.1f}%</td></tr>"
+                    for _, r in t_plates.head(5).iterrows()
+                )
+                cat_rows = "".join(
+                    f"<tr><td>{r['Category']}</td><td>₹{int(r['Revenue']):,}</td><td>{r['Rev %']:.1f}%</td><td>{int(r['Plates']):,}</td></tr>"
+                    for _, r in cat_rpt.iterrows()
+                )
+                html_body = f"""
+                <html><body style="font-family:Arial,sans-serif;color:#222;max-width:700px;margin:auto">
+                <h2 style="color:#10b981">Steamio Engine — {period} Report</h2>
+                <h3>{period_label}</h3>
+                <table border=0 cellpadding=8 style="width:100%;background:#f9fafb;border-radius:8px">
+                <tr><td><b>Revenue (Petpooja)</b></td><td style="font-size:1.3em;color:#10b981">₹{rev:,}</td>
+                    <td><b>Bills</b></td><td style="font-size:1.3em">{bills:,}</td></tr>
+                <tr><td><b>Plates Sold</b></td><td style="font-size:1.3em">{plates:,}</td>
+                    <td><b>Avg Order Value</b></td><td style="font-size:1.3em">₹{aov:,.0f}</td></tr>
+                {"<tr><td><b>UPI Revenue</b></td><td style='font-size:1.3em;color:#3b82f6'>₹" + str(upi_rev) + f":,</td><td><b>Difference</b></td><td style='font-size:1.3em;color:{'#ef4444' if diff>500 else '#10b981'}'>₹{diff:,}</td></tr>" if not upi_filter.empty else ""}
+                </table>
+                <h3 style="margin-top:24px">Top 5 Items by Revenue</h3>
+                <table border=1 cellpadding=6 style="width:100%;border-collapse:collapse">
+                <tr style="background:#10b981;color:white"><th>Item</th><th>Revenue</th><th>Rev %</th></tr>
+                {top5_rev_rows}</table>
+                <h3 style="margin-top:24px">Top 5 Items by Plates Sold</h3>
+                <table border=1 cellpadding=6 style="width:100%;border-collapse:collapse">
+                <tr style="background:#3b82f6;color:white"><th>Item</th><th>Plates</th><th>% of Total</th></tr>
+                {top5_plates_rows}</table>
+                <h3 style="margin-top:24px">Category Breakdown</h3>
+                <table border=1 cellpadding=6 style="width:100%;border-collapse:collapse">
+                <tr style="background:#6d28d9;color:white"><th>Category</th><th>Revenue</th><th>Rev %</th><th>Plates</th></tr>
+                {cat_rows}</table>
+                <p style="color:#888;font-size:0.85em;margin-top:32px">
+                Generated by Steamio Intelligence Hub | {pd.Timestamp.now().strftime('%d %b %Y %H:%M')}</p>
+                </body></html>
+                """
+                try:
+                    msg = MIMEMultipart('alternative')
+                    msg['Subject'] = f"Steamio {period} Report — {period_label}"
+                    msg['From']    = smtp_user
+                    msg['To']     = to_email
+                    msg.attach(MIMEText(html_body, 'html'))
+                    recipients = [e.strip() for e in to_email.split(',')]
+                    with smtplib.SMTP(smtp_host, int(smtp_port)) as server:
+                        server.starttls()
+                        server.login(smtp_user, smtp_pass)
+                        server.sendmail(smtp_user, recipients, msg.as_string())
+                    st.success(f"Report sent to {to_email}")
+                except Exception as e_mail:
+                    st.error(f"Email failed: {e_mail}")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TAB 12 — CUSTOMER RETENTION
+# ─────────────────────────────────────────────────────────────────────────────
+elif tab == "👥 Customer Retention":
+    st.title("👥 Customer Retention")
+    st.caption("Repeat customer analysis from UPI transaction names. Not 100% accurate (names vary by UPI app) but gives solid directional insight on loyalty.")
+
+    if UPI_RAW.empty:
+        st.info("No UPI data uploaded yet. Go to **Upload New Data** → UPI Bank Statement section to upload your HDFC Smart Vyapar CSV.")
+        st.stop()
+
+    upi = UPI_RAW.copy()
+
+    # ── SUMMARY METRICS ──
+    total_upi_txns = len(upi)
+    total_upi_rev  = int(upi['amount'].sum())
+    total_customers = upi['payer_name'].nunique()
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Total UPI Transactions", f"{total_upi_txns:,}")
+    k2.metric("Total UPI Revenue", f"₹{total_upi_rev:,}")
+    k3.metric("Unique Payer Names", f"{total_customers:,}")
+
+    st.markdown("---")
+
+    # ── REPEAT CUSTOMER ANALYSIS ──
+    cust = upi.groupby('payer_name').agg(
+        Visits=('transaction_date', 'nunique'),
+        Transactions=('id', 'count'),
+        Total_Spend=('amount', 'sum'),
+        First_Visit=('transaction_date', 'min'),
+        Last_Visit=('transaction_date', 'max'),
+    ).reset_index()
+    cust['Avg Spend/Visit'] = (cust['Total_Spend'] / cust['Visits']).round(0).astype(int)
+    cust['Days Since Last'] = (pd.Timestamp.now().normalize() - cust['Last_Visit']).dt.days
+
+    repeat = cust[cust['Visits'] >= 2].sort_values('Visits', ascending=False)
+    one_time = cust[cust['Visits'] == 1]
+
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Repeat Customers (2+ visits)", f"{len(repeat):,}",
+              f"{len(repeat)/total_customers*100:.1f}% of all")
+    r2.metric("One-Time Customers", f"{len(one_time):,}",
+              f"{len(one_time)/total_customers*100:.1f}% of all")
+    r3.metric("Avg Spend per Visit (repeats)",
+              f"₹{int(repeat['Avg Spend/Visit'].mean()):,}" if not repeat.empty else "—")
+
+    st.markdown("---")
+    st.subheader("Top Repeat Customers")
+    st.caption("Sorted by number of visit days. Each visit day = a day they made at least one UPI payment.")
+
+    if repeat.empty:
+        st.info("No repeat customers found yet in the uploaded UPI data.")
+    else:
+        top_repeats = repeat.head(50).copy()
+        top_repeats['First_Visit'] = top_repeats['First_Visit'].dt.strftime('%d %b %Y')
+        top_repeats['Last_Visit']  = top_repeats['Last_Visit'].dt.strftime('%d %b %Y')
+        top_repeats['Total_Spend'] = top_repeats['Total_Spend'].apply(lambda x: f"₹{x:,}")
+        top_repeats['Avg Spend/Visit'] = top_repeats['Avg Spend/Visit'].apply(lambda x: f"₹{x:,}")
+        top_repeats.columns = ['Customer Name','Visit Days','Transactions','Total Spend',
+                                'First Visit','Last Visit','Avg Spend/Visit','Days Since Last']
+        st.dataframe(top_repeats, use_container_width=True, hide_index=True)
+
+        # Visit frequency chart
+        st.markdown("---")
+        st.subheader("Visit Frequency Distribution")
+        freq = cust['Visits'].value_counts().sort_index().reset_index()
+        freq.columns = ['Visit Days','Customers']
+        fig_freq = px.bar(freq, x='Visit Days', y='Customers',
+                          title="How many customers visited X times?",
+                          color='Customers', color_continuous_scale='Blues',
+                          text='Customers')
+        fig_freq.update_traces(texttemplate='%{text:,}', textposition='outside')
+        st.plotly_chart(fig_freq, use_container_width=True)
+
+        # Top spenders
+        st.markdown("---")
+        st.subheader("Top 20 Customers by Total Spend")
+        top_spend = cust.sort_values('Total_Spend', ascending=False).head(20).copy()
+        fig_spend = px.bar(top_spend, x='Total_Spend', y='payer_name', orientation='h',
+                           title="Top 20 Spenders — UPI Total",
+                           color='Total_Spend', color_continuous_scale='Greens',
+                           text='Total_Spend')
+        fig_spend.update_traces(texttemplate='₹%{text:,}', textposition='outside')
+        fig_spend.update_layout(yaxis={'categoryorder':'total ascending'})
+        fig_spend.update_xaxes(tickformat=',d')
+        st.plotly_chart(fig_spend, use_container_width=True)
+
+        # ── CHURN SIGNAL ──
+        st.markdown("---")
+        st.subheader("Churn Signal — Customers Who Haven't Come Back")
+        churn_days = st.slider("Flag customers not seen in last N days", 14, 90, 30, key="churn_days")
+        churned = cust[cust['Days Since Last'] > churn_days].sort_values('Total_Spend', ascending=False)
+        st.metric(f"Customers not seen in >{churn_days} days", f"{len(churned):,}")
+        if not churned.empty:
+            ch = churned.head(30).copy()
+            ch['Total_Spend'] = ch['Total_Spend'].apply(lambda x: f"₹{x:,}")
+            ch['Last_Visit']  = ch['Last_Visit'].dt.strftime('%d %b %Y')
+            ch.columns = ['Name','Visit Days','Txns','Total Spend','First Visit','Last Visit',
+                          'Avg Spend/Visit','Days Since Last']
+            st.dataframe(ch[['Name','Visit Days','Total Spend','Last Visit','Days Since Last']],
+                         use_container_width=True, hide_index=True)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TAB 13 — UPLOAD NEW DATA
 # ─────────────────────────────────────────────────────────────────────────────
 elif tab == "⬆️ Upload New Data":
     st.title("⬆️ Upload New Sales Data")
@@ -1424,3 +1853,192 @@ The dashboard will automatically map columns, skip any rows already in the datab
 
             except Exception as e:
                 st.error(f"Insert failed: {e}")
+
+    # ── UPI BANK STATEMENT UPLOAD ──────────────────────────────────────────────
+    st.markdown("---")
+    st.header("UPI Bank Statement Upload")
+    st.caption("Upload your HDFC Smart Vyapar UPI transaction CSV. Used for revenue reconciliation and repeat customer analysis.")
+
+    with st.expander("📖 How to export from HDFC Smart Vyapar (click to expand)", expanded=False):
+        st.markdown("""
+**Steps to get your UPI transaction CSV:**
+
+1. Open the **HDFC Smart Vyapar** app on your phone
+2. Go to **Transactions** → **Download / Export**
+3. Select the date range (export at least the same period as your Petpooja data)
+4. Download the CSV file and upload it here
+
+**Expected columns:** `transaction date`, `transaction time`, `terminal id`, `transaction state`, `transaction amount`, `payer's name`
+        """)
+
+    st.subheader("Expected UPI CSV Format")
+    st.dataframe(pd.DataFrame([{
+        'transaction date': '2026-03-01',
+        'transaction time': '10:30:00 PM',
+        'terminal id': '82033394',
+        'transaction state': 'SaleSuccess',
+        'transaction amount': '349',
+        "payer's name": 'RAHUL SHARMA'
+    }]), use_container_width=True, hide_index=True)
+
+    upi_file = st.file_uploader(
+        "Drop your UPI CSV here",
+        type=["csv"],
+        key="upi_uploader",
+        help="Export from HDFC Smart Vyapar and upload here."
+    )
+
+    if upi_file is not None:
+        try:
+            upi_raw = pd.read_csv(upi_file)
+        except Exception as e:
+            st.error(f"Could not read UPI file: {e}")
+            st.stop()
+
+        st.subheader("Preview of UPI File")
+        st.dataframe(upi_raw.head(5), use_container_width=True, hide_index=True)
+        st.caption(f"File has **{len(upi_raw):,} rows** | Columns: `{list(upi_raw.columns)}`")
+
+        # Normalise column names
+        upi_raw.columns = upi_raw.columns.str.strip().str.lower()
+        col_map_upi = {
+            'transaction_date':    ['transaction date','date'],
+            'transaction_time':    ['transaction time','time'],
+            'terminal_id':         ['terminal id','terminal_id'],
+            'transaction_state':   ['transaction state','transaction_state','state'],
+            'amount':              ['transaction amount','amount','transaction_amount'],
+            'payer_name':          ["payer's name","payer name","payer_name","name"],
+            'time_slot':           ['time slot','time_slot'],
+            'stall_place':         ['stall place','stall_place','stall'],
+            'day_of_week':         ['day'],
+            'time_slot_number':    ['time slot number','time_slot_number','slot number'],
+            'week_start':          ['week'],
+        }
+        rename_upi = {}
+        for std, variants in col_map_upi.items():
+            for v in variants:
+                if v in upi_raw.columns:
+                    rename_upi[v] = std
+                    break
+
+        upi_raw = upi_raw.rename(columns=rename_upi)
+        required_upi = ['transaction_date','transaction_state','amount','payer_name']
+        missing_upi = [c for c in required_upi if c not in upi_raw.columns]
+        if missing_upi:
+            st.error(f"Could not find required columns: **{', '.join(missing_upi)}**. Your file has: `{list(upi_raw.columns)}`")
+            st.stop()
+
+        # Clean
+        upi_raw['transaction_date'] = pd.to_datetime(upi_raw['transaction_date'], errors='coerce').dt.date
+        upi_raw['amount']           = pd.to_numeric(upi_raw['amount'], errors='coerce').fillna(0).astype(int)
+        upi_raw['payer_name']       = upi_raw['payer_name'].astype(str).str.strip()
+        upi_raw['terminal_id']      = upi_raw.get('terminal_id', pd.Series([''] * len(upi_raw))).astype(str)
+        upi_raw['transaction_state']= upi_raw['transaction_state'].astype(str).str.strip()
+        upi_raw['time_slot']        = upi_raw['time_slot'].astype(str) if 'time_slot' in upi_raw.columns else ''
+        upi_raw['stall_place']      = upi_raw['stall_place'].astype(str) if 'stall_place' in upi_raw.columns else ''
+        upi_raw['day_of_week']      = upi_raw['day_of_week'].astype(str) if 'day_of_week' in upi_raw.columns else ''
+        upi_raw['time_slot_number'] = pd.to_numeric(upi_raw.get('time_slot_number', 0), errors='coerce').fillna(0).astype(int)
+
+        # Parse week_start
+        if 'week_start' in upi_raw.columns:
+            upi_raw['week_start'] = pd.to_datetime(upi_raw['week_start'], errors='coerce').dt.date
+        else:
+            upi_raw['week_start'] = None
+
+        # Parse time
+        if 'transaction_time' in upi_raw.columns:
+            upi_raw['transaction_time'] = pd.to_datetime(
+                upi_raw['transaction_time'].astype(str), format='mixed', errors='coerce'
+            ).dt.time
+        else:
+            upi_raw['transaction_time'] = None
+
+        upi_bad = upi_raw[upi_raw['transaction_date'].isna()]
+        if not upi_bad.empty:
+            st.warning(f"⚠️ {len(upi_bad)} rows have unparseable dates and will be skipped.")
+            upi_raw = upi_raw[upi_raw['transaction_date'].notna()]
+
+        all_success = upi_raw[upi_raw['transaction_state'] == 'SaleSuccess']
+        st.info(f"File has **{len(upi_raw):,} total rows** — **{len(all_success):,} SaleSuccess** transactions "
+                f"covering dates **{upi_raw['transaction_date'].min()}** to **{upi_raw['transaction_date'].max()}**.")
+
+        # Duplicate check
+        date_min = str(upi_raw['transaction_date'].min())
+        date_max = str(upi_raw['transaction_date'].max())
+        try:
+            existing_upi = db.query(
+                f"SELECT transaction_date, amount, payer_name FROM steamio_upi_transactions "
+                f"WHERE transaction_date BETWEEN '{date_min}' AND '{date_max}' "
+                f"AND transaction_state = 'SaleSuccess'",
+                ttl="0s"
+            )
+        except Exception:
+            existing_upi = pd.DataFrame()
+
+        if not existing_upi.empty:
+            existing_upi['transaction_date'] = pd.to_datetime(existing_upi['transaction_date']).dt.date
+            existing_upi['key'] = (existing_upi['transaction_date'].astype(str) + '|' +
+                                   existing_upi['amount'].astype(str) + '|' +
+                                   existing_upi['payer_name'].str.strip())
+            upi_raw['key'] = (upi_raw['transaction_date'].astype(str) + '|' +
+                              upi_raw['amount'].astype(str) + '|' +
+                              upi_raw['payer_name'])
+            new_upi = upi_raw[~upi_raw['key'].isin(existing_upi['key'])].drop(columns=['key'])
+        else:
+            new_upi = upi_raw.copy()
+
+        st.success(f"**{len(new_upi):,} new rows** to insert (skipping {len(upi_raw) - len(new_upi):,} duplicates).")
+
+        if len(new_upi) == 0:
+            st.info("All rows already exist in the database for this date range.")
+        else:
+            if st.button("Confirm — Insert UPI Data", key="upi_insert"):
+                try:
+                    from psycopg2.extras import execute_values
+                    upi_tuples = []
+                    for r in new_upi.itertuples(index=False):
+                        upi_tuples.append((
+                            str(r.transaction_date),
+                            str(r.transaction_time) if r.transaction_time else None,
+                            str(r.terminal_id)[:30],
+                            str(r.transaction_state)[:30],
+                            int(r.amount),
+                            str(r.payer_name)[:500],
+                            str(getattr(r, 'time_slot', ''))[:60],
+                            str(getattr(r, 'stall_place', ''))[:100],
+                            str(getattr(r, 'day_of_week', ''))[:20],
+                            int(getattr(r, 'time_slot_number', 0) or 0),
+                            str(r.week_start) if r.week_start else None,
+                        ))
+
+                    engine = db._instance.engine
+                    with st.spinner(f"Inserting {len(upi_tuples):,} UPI rows…"):
+                        rc = engine.raw_connection()
+                        try:
+                            uc = rc.cursor()
+                            uc.execute("""
+                                SELECT setval(
+                                    pg_get_serial_sequence('steamio_upi_transactions','id'),
+                                    COALESCE((SELECT MAX(id) FROM steamio_upi_transactions), 0)
+                                )
+                            """)
+                            execute_values(
+                                uc,
+                                """INSERT INTO steamio_upi_transactions
+                                   (transaction_date, transaction_time, terminal_id, transaction_state,
+                                    amount, payer_name, time_slot, stall_place, day_of_week,
+                                    time_slot_number, week_start)
+                                   VALUES %s""",
+                                upi_tuples, page_size=500
+                            )
+                            rc.commit()
+                        finally:
+                            uc.close()
+                            rc.close()
+
+                    st.success(f"Inserted **{len(upi_tuples):,} UPI rows**! Go to **Customer Retention** tab to explore.")
+                    st.cache_data.clear()
+                    st.balloons()
+
+                except Exception as e:
+                    st.error(f"UPI insert failed: {e}")
