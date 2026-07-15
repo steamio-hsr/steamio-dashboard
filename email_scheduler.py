@@ -24,7 +24,7 @@ SENT_LOG_PATH = ".email_sent_log.json"
 
 DB_URL = (
     f"postgresql+psycopg2://{os.environ['PGUSER']}:{os.environ['PGPASSWORD']}"
-    f"@{os.environ['PGHOST']}:{os.environ.get('PGPORT', 5432)}/{os.environ['PGDATABASE']}"
+    f"@{os.environ['PGHOST']}:{os.environ.get('PGPORT', 5432)}/{os.environ['PGDATABASE']}?sslmode=require"
 )
 
 
