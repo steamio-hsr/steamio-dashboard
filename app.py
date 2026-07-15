@@ -194,61 +194,77 @@ if tab == "🏆 Executive Performance Cockpit":
     st.markdown("---")
     st.subheader("📈 Growth KPIs")
 
-    # All growth KPIs are anchored to the LAST date in the selected range
-    cutoff    = df['sale_date'].max()
-    anchor_d  = df['sale_date'].min()
-    range_days = (cutoff - anchor_d).days + 1
+    # Growth KPIs always use the full RAW dataset so they reflect actual current state
+    # regardless of what date filter is applied on the sidebar.
+    raw_cutoff  = RAW['sale_date'].max()
+    raw_months  = sorted(RAW['YearMonth'].unique())
 
     st.info(
-        f"📌 **Anchor date: {cutoff.date()}** (last day in your selected period). "
-        f"All comparisons below are relative to this date — not today's calendar date. "
-        f"Your selection spans **{range_days} days** ({anchor_d.date()} → {cutoff.date()})."
+        f"📌 Growth KPIs are anchored to the **most recent date in your database: {raw_cutoff.date()}**. "
+        "They always show current business health regardless of the date filter above."
     )
 
-    # Day-level metrics: anchored to cutoff vs cutoff-1
-    last_day_rev  = int(df[df['sale_date'] == cutoff]['final_total'].sum())
-    prev_day_rev  = int(df[df['sale_date'] == cutoff - pd.Timedelta(days=1)]['final_total'].sum())
-    vs_yest       = ((last_day_rev - prev_day_rev) / prev_day_rev * 100) if prev_day_rev > 0 else 0
+    # 1. Week-over-Week: last 7 days vs prior 7 days (revenue)
+    this_wk_rev  = int(RAW[RAW['sale_date'] > raw_cutoff - pd.Timedelta(days=7)]['final_total'].sum())
+    prev_wk_rev  = int(RAW[(RAW['sale_date'] > raw_cutoff - pd.Timedelta(days=14)) &
+                            (RAW['sale_date'] <= raw_cutoff - pd.Timedelta(days=7))]['final_total'].sum())
+    wow          = ((this_wk_rev - prev_wk_rev) / prev_wk_rev * 100) if prev_wk_rev > 0 else 0
 
-    # Same weekday last week
-    same_day_lw   = df[df['sale_date'] == cutoff - pd.Timedelta(days=7)]['final_total'].sum()
-    vs_lw         = ((last_day_rev - same_day_lw) / same_day_lw * 100) if same_day_lw > 0 else 0
+    # 2. Avg Daily Revenue: this 7-day window vs prior 7-day window
+    this_wk_days = RAW[RAW['sale_date'] > raw_cutoff - pd.Timedelta(days=7)]['sale_date'].nunique()
+    prev_wk_days = RAW[(RAW['sale_date'] > raw_cutoff - pd.Timedelta(days=14)) &
+                       (RAW['sale_date'] <= raw_cutoff - pd.Timedelta(days=7))]['sale_date'].nunique()
+    this_wk_daily = this_wk_rev / this_wk_days if this_wk_days > 0 else 0
+    prev_wk_daily = prev_wk_rev / prev_wk_days if prev_wk_days > 0 else 0
+    daily_chg     = ((this_wk_daily - prev_wk_daily) / prev_wk_daily * 100) if prev_wk_daily > 0 else 0
 
-    # WoW: 7-day window ending at cutoff vs same 7-day window one week prior
-    this_wk  = df[df['sale_date'] > cutoff - pd.Timedelta(days=7)]['final_total'].sum()
-    prev_wk  = df[(df['sale_date'] > cutoff - pd.Timedelta(days=14)) &
-                  (df['sale_date'] <= cutoff - pd.Timedelta(days=7))]['final_total'].sum()
-    wow      = ((this_wk - prev_wk) / prev_wk * 100) if prev_wk > 0 else 0
+    # 3. Weekend (Sat+Sun) revenue: most recent week vs prior week
+    raw_wknd_grp = (RAW[RAW['Day_of_Week'].isin(['Saturday','Sunday'])]
+                    .groupby('Week_Label')['final_total'].sum()
+                    .reset_index()
+                    .merge(RAW[['Week_Label','Week_Start']].drop_duplicates(), on='Week_Label')
+                    .sort_values('Week_Start', ascending=False))
+    if len(raw_wknd_grp) >= 2:
+        this_wknd_rev  = int(raw_wknd_grp.iloc[0]['final_total'])
+        prev_wknd_rev  = int(raw_wknd_grp.iloc[1]['final_total'])
+        wknd_label     = raw_wknd_grp.iloc[0]['Week_Label']
+        prev_wknd_lbl  = raw_wknd_grp.iloc[1]['Week_Label']
+        wow_wknd       = ((this_wknd_rev - prev_wknd_rev) / prev_wknd_rev * 100) if prev_wknd_rev > 0 else 0
+    elif len(raw_wknd_grp) == 1:
+        this_wknd_rev = int(raw_wknd_grp.iloc[0]['final_total'])
+        prev_wknd_rev = 0; wow_wknd = 0
+        wknd_label = raw_wknd_grp.iloc[0]['Week_Label']; prev_wknd_lbl = "no prior data"
+    else:
+        this_wknd_rev = prev_wknd_rev = 0; wow_wknd = 0
+        wknd_label = prev_wknd_lbl = "—"
 
-    # MoM: current month in range vs prior month
-    this_mo     = df[df['YearMonth'] == df['YearMonth'].max()]['final_total'].sum()
-    prev_mos    = sorted(df['YearMonth'].unique())
-    prev_mo_rev = df[df['YearMonth'] == prev_mos[-2]]['final_total'].sum() if len(prev_mos) >= 2 else 0
-    mom         = ((this_mo - prev_mo_rev) / prev_mo_rev * 100) if prev_mo_rev > 0 else 0
+    # 4. Month-over-Month: most recent month vs prior month (from RAW)
+    this_mo_rev  = int(RAW[RAW['YearMonth'] == raw_months[-1]]['final_total'].sum())
+    prev_mo_rev  = int(RAW[RAW['YearMonth'] == raw_months[-2]]['final_total'].sum()) if len(raw_months) >= 2 else 0
+    mom          = ((this_mo_rev - prev_mo_rev) / prev_mo_rev * 100) if prev_mo_rev > 0 else 0
 
-    cutoff_dow = cutoff.day_name()
-    prev_dow   = (cutoff - pd.Timedelta(days=7)).date()
-
-    g1,g2,g3,g4 = st.columns(4)
+    g1, g2, g3, g4 = st.columns(4)
     g1.metric(
-        f"Last Day vs Day Before",
-        inr(last_day_rev), pct(vs_yest),
-        help=f"{cutoff.date()} revenue vs {(cutoff - pd.Timedelta(days=1)).date()}"
+        "Revenue — This Week vs Last Week",
+        inr(this_wk_rev), pct(wow),
+        help=f"Last 7 days (ending {raw_cutoff.date()}) vs the 7 days before that"
     )
     g2.metric(
-        f"Last {cutoff_dow} vs Same Day Prior Week",
-        inr(last_day_rev), pct(vs_lw),
-        help=f"{cutoff.date()} vs {prev_dow} — same weekday, one week earlier"
+        "Avg Daily Revenue — This Week vs Last",
+        inr(int(this_wk_daily)), pct(daily_chg),
+        help=f"This week: ₹{this_wk_rev:,} over {this_wk_days} days vs "
+             f"last week: ₹{prev_wk_rev:,} over {prev_wk_days} days"
     )
     g3.metric(
-        "WoW (Last 7d vs Prior 7d)",
-        inr(int(this_wk)), pct(wow),
-        help=f"Revenue from the 7 days ending {cutoff.date()} vs the 7 days before that"
+        f"Weekend Revenue (Sat+Sun) — WoW",
+        inr(this_wknd_rev) if this_wknd_rev else "No weekend data",
+        pct(wow_wknd) if prev_wknd_rev > 0 else None,
+        help=f"Week of {wknd_label} vs week of {prev_wknd_lbl}"
     )
     g4.metric(
-        "MoM (Current vs Prior Month)",
-        inr(int(this_mo)), pct(mom),
-        help=f"{df['YearMonth'].max()} vs {prev_mos[-2] if len(prev_mos)>=2 else 'N/A'}"
+        f"Month: {raw_months[-1]} vs {raw_months[-2] if len(raw_months) >= 2 else 'N/A'}",
+        inr(this_mo_rev), pct(mom) if prev_mo_rev > 0 else None,
+        help="Full calendar month comparison from all data in the database"
     )
 
     st.markdown("---")
