@@ -12,4 +12,7 @@ username = "${PGUSER}"
 password = "${PGPASSWORD}"
 EOF
 
+python email_scheduler.py >> /tmp/email_scheduler.log 2>&1 &
+echo "Email scheduler started (PID $!)"
+
 streamlit run app.py

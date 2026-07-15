@@ -1,0 +1,13 @@
+{
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 587,
+  "smtp_user": "",
+  "smtp_pass": "",
+  "recipients": "",
+  "daily_enabled": false,
+  "daily_time": "23:30",
+  "weekly_enabled": false,
+  "weekly_time": "23:30",
+  "monthly_enabled": false,
+  "monthly_time": "23:30"
+}

@@ -312,7 +312,7 @@ if tab == "🏆 Executive Performance Cockpit":
     d3.metric("Weekend Revenue Share",  f"{wknd_pct}%",
               f"All Sat+Sun in period: ₹{wknd_rev:,}  |  All Mon–Fri: ₹{wkday_rev:,}")
     st.caption(
-        f"⚠️ These metrics cover the **full selected period** ({anchor_d.date()} → {cutoff.date()}). "
+        f"⚠️ These metrics cover the **full selected period** ({df['sale_date'].min().date()} → {df['sale_date'].max().date()}). "
         f"Peak Hour = hour with highest cumulative revenue summed across all {days} operating days."
     )
 
@@ -613,6 +613,7 @@ elif tab == "📊 Sales Intelligence Hub":
     top_ord_disp.columns = ['Item Name','Category','Plates Sold','Revenue (₹)','% of Total Plates','Avg Price (₹)']
     top_ord_disp['Revenue (₹)'] = top_ord_disp['Revenue (₹)'].apply(lambda x: f"₹{x:,}")
     top_ord_disp['% of Total Plates'] = top_ord_disp['% of Total Plates'].apply(lambda x: f"{x:.2f}%")
+    top_ord_disp['Avg Price (₹)'] = top_ord_disp['Avg Price (₹)'].astype(object)
     top_ord_disp.loc[top_ord_disp['Item Name']=='TOTAL (top 20)','Avg Price (₹)'] = '—'
     top_ord_disp['Avg Price (₹)'] = top_ord_disp['Avg Price (₹)'].apply(
         lambda x: f"₹{int(x):,}" if x != '—' else '—')
@@ -1208,100 +1209,298 @@ elif tab == "🏥 Operations Health Monitor":
 # ─────────────────────────────────────────────────────────────────────────────
 elif tab == "💡 Insights & Recommendations":
     st.title("💡 Insights & Recommendations")
-    st.caption("Auto-generated from your sales data. Refreshes every 2 minutes.")
+    st.caption("Actionable, data-driven guidance from your sales patterns. Each insight tells you **what to do**, not just what happened.")
 
-    insights = []
-    warnings = []
-    successes = []
+    total_bills  = df['invoice_no'].nunique()
+    total_rev    = int(df['final_total'].sum())
+    total_plates = int(df['qty'].sum())
+    n_days       = df['sale_date'].nunique()
+    avg_daily    = total_rev / n_days if n_days > 0 else 0
+    cutoff       = df['sale_date'].max()
 
-    total_bills = df['invoice_no'].nunique()
-    total_rev   = int(df['final_total'].sum())
-    cutoff      = df['sale_date'].max()
+    # ── Build Menu Engineering data (same logic as Sales Intelligence) ──
+    me = df.groupby(['item_name','category']).agg(
+        qty=('qty','sum'), revenue=('final_total','sum')
+    ).reset_index()
+    me['avg_price'] = (me['revenue'] / me['qty']).round(0)
+    n_skus = len(me)
+    pop_thresh   = 0.70 * (me['qty'].sum() / n_skus) if n_skus > 0 else 0
+    price_thresh = (me['revenue'].sum() / me['qty'].sum()) if me['qty'].sum() > 0 else 0
 
-    # 1. WoW revenue
-    this_wk = df[df['sale_date'] > cutoff - pd.Timedelta(days=7)]['final_total'].sum()
-    prev_wk = df[(df['sale_date'] > cutoff-pd.Timedelta(days=14)) &
-                 (df['sale_date'] <= cutoff-pd.Timedelta(days=7))]['final_total'].sum()
-    if prev_wk > 0:
-        wow = (this_wk - prev_wk) / prev_wk * 100
-        if wow >= 5:
-            successes.append(f"📈 Revenue is up **{wow:.1f}%** this week vs last week. Strong momentum.")
-        elif wow <= -5:
-            warnings.append(f"📉 Revenue is down **{abs(wow):.1f}%** this week vs last week. Investigate causes.")
+    def _q(row):
+        hv = row['qty'] >= pop_thresh
+        hp = row['avg_price'] >= price_thresh
+        if hv and hp:     return 'Stars'
+        if hv and not hp: return 'Workhorses'
+        if not hv and hp: return 'Puzzles'
+        return 'Dogs'
+    me['q'] = me.apply(_q, axis=1)
+    stars      = me[me['q']=='Stars'].sort_values('revenue', ascending=False)
+    puzzles    = me[me['q']=='Puzzles'].sort_values('revenue', ascending=False)
+    dogs       = me[me['q']=='Dogs'].sort_values('qty')
+    workhorses = me[me['q']=='Workhorses'].sort_values('revenue', ascending=False)
+
+    # ── WoW from RAW (never filtered) ──
+    rc = RAW['sale_date'].max()
+    rw_this = int(RAW[RAW['sale_date'] > rc - pd.Timedelta(days=7)]['final_total'].sum())
+    rw_prev = int(RAW[(RAW['sale_date'] > rc - pd.Timedelta(days=14)) &
+                      (RAW['sale_date'] <= rc - pd.Timedelta(days=7))]['final_total'].sum())
+    wow_now = ((rw_this - rw_prev) / rw_prev * 100) if rw_prev > 0 else None
+
+    # ── Day-of-week averages ──
+    dow_avg = df.groupby(['Day_of_Week','sale_date'])['final_total'].sum().reset_index()
+    dow_avg = dow_avg.groupby('Day_of_Week')['final_total'].mean()
+    dow_order = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
+    weakest_day  = dow_avg.reindex(dow_order).dropna().idxmin()
+    strongest_day = dow_avg.reindex(dow_order).dropna().idxmax()
+    weakest_rev  = int(dow_avg[weakest_day])
+    strongest_rev = int(dow_avg[strongest_day])
+
+    # ── Peak & slow hours ──
+    hr_rev = df.groupby('hour')['final_total'].sum()
+    peak_hr  = int(hr_rev.idxmax())
+    slow_hr  = int(hr_rev.idxmin())
+    peak_pct = round(hr_rev.max() / total_rev * 100, 1)
+
+    # ── Bill size distribution ──
+    bill_totals = df.groupby('invoice_no')['final_total'].sum()
+    small_bills = int((bill_totals < 200).sum())
+    small_pct   = round(small_bills / len(bill_totals) * 100, 1) if len(bill_totals) > 0 else 0
+
+    # ── Basket pairs ──
+    pairs = {}
+    for inv, grp in df.groupby('invoice_no')['item_name']:
+        items = sorted(grp.unique())
+        if len(items) > 1:
+            for a, b in combinations(items, 2):
+                pairs[(a, b)] = pairs.get((a, b), 0) + 1
+    top_pair = max(pairs.items(), key=lambda x: x[1]) if pairs else None
+
+    # ── Dead SKUs (0 plates in selected period) vs all-time menu ──
+    all_items_raw  = RAW['item_name'].nunique()
+    active_items   = df['item_name'].nunique()
+    dead_count     = all_items_raw - active_items
+
+    # ── Pricing opportunity: high-volume items priced below average ──
+    price_opp = me[(me['qty'] >= pop_thresh) & (me['avg_price'] < price_thresh)].sort_values('qty', ascending=False)
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # SECTION 1 — REVENUE MOMENTUM
+    # ─────────────────────────────────────────────────────────────────────────────
+    st.subheader("📊 Revenue Momentum")
+    if wow_now is not None:
+        if wow_now >= 10:
+            st.success(f"**Strong week.** Revenue is up **{wow_now:.1f}%** vs the week before (₹{rw_this:,} vs ₹{rw_prev:,}). "
+                       "Keep the current menu mix and staffing — don't fix what isn't broken.")
+        elif wow_now >= 3:
+            st.success(f"**Positive momentum.** Revenue up **{wow_now:.1f}%** WoW. "
+                       "Push the top 2–3 Puzzles harder on social this week to build on the trend.")
+        elif wow_now <= -10:
+            st.error(f"**Revenue is down {abs(wow_now):.1f}% this week** vs last week (₹{rw_this:,} vs ₹{rw_prev:,}). "
+                     f"**Action:** Check if a popular item ran out of stock, or if there was a closure/shortened hours day. "
+                     f"Run a limited-time offer (e.g. ₹50 off any combo order) this weekend to recover.")
+        elif wow_now <= -3:
+            st.warning(f"**Slight dip.** Revenue down **{abs(wow_now):.1f}%** WoW. "
+                       "Not alarming yet — but push a weekend special and monitor. "
+                       "Check if your {weakest_day} numbers are dragging the average down.")
         else:
-            insights.append(f"📊 Revenue is relatively flat WoW ({wow:+.1f}%). Stable but growth opportunity exists.")
+            st.info(f"Revenue is flat WoW ({wow_now:+.1f}%). Stability is good for a food kiosk, but there is clear upside. "
+                    "Consider promoting a Puzzle item this week to unlock growth.")
 
-    # 2. SKU concentration
-    sku_rev = df.groupby('item_name')['final_total'].sum().sort_values(ascending=False)
-    top5_pct = round(sku_rev.head(5).sum() / sku_rev.sum() * 100, 1) if sku_rev.sum() > 0 else 0
-    if top5_pct > 60:
-        warnings.append(f"⚠️ Top 5 SKUs contribute **{top5_pct}%** of revenue. High menu dependency — diversify promotions.")
-    else:
-        insights.append(f"✅ Menu is reasonably distributed. Top 5 SKUs = **{top5_pct}%** of revenue.")
+    wknd_rev_p  = int(df[df['is_weekend']]['final_total'].sum())
+    wknd_days_p = df[df['is_weekend']]['sale_date'].nunique()
+    wkday_days_p = df[~df['is_weekend']]['sale_date'].nunique()
+    if wknd_days_p > 0 and wkday_days_p > 0:
+        wknd_d = wknd_rev_p / wknd_days_p
+        wkday_d = int(df[~df['is_weekend']]['final_total'].sum()) / wkday_days_p
+        wknd_premium = (wknd_d / wkday_d - 1) * 100 if wkday_d > 0 else 0
+        if wknd_premium >= 20:
+            st.success(f"**Weekend premium is healthy at +{wknd_premium:.0f}%** — weekends generate {inr(int(wknd_d))} vs {inr(int(wkday_d))} on weekdays. "
+                       "Your weekend customers spend more. Consider a weekend-only premium combo or add-on item.")
+        elif wknd_premium < 5:
+            st.warning(f"**Weekends are barely outperforming weekdays** (+{wknd_premium:.0f}%). "
+                       "A food kiosk should see 20–40% higher weekend numbers. "
+                       "**Action:** Create a weekend-exclusive item or bundle (e.g. 'Saturday Special Dimsum Platter') to drive trial.")
 
-    # 3. Declining SKUs (3 consecutive weeks)
-    weekly_sku = df.groupby(['item_name','Week_Label'])['qty'].sum().reset_index()
-    weeks = sorted(df[['Week_Label','Week_Start']].drop_duplicates().set_index('Week_Label')['Week_Start'].items(),
-                   key=lambda x: x[1])
-    recent_weeks = [w[0] for w in weeks[-3:]]
-    if len(recent_weeks) == 3:
-        for item in df['item_name'].unique():
-            w = weekly_sku[weekly_sku['item_name']==item].set_index('Week_Label')['qty']
-            vals = [w.get(wk, 0) for wk in recent_weeks]
-            if vals[0] > vals[1] > vals[2] and vals[0] > 5:
-                warnings.append(f"📉 **{item}** declining for 3 consecutive weeks ({int(vals[0])}→{int(vals[1])}→{int(vals[2])} plates). Needs attention.")
+    # ─────────────────────────────────────────────────────────────────────────────
+    # SECTION 2 — MENU ACTIONS
+    # ─────────────────────────────────────────────────────────────────────────────
+    st.markdown("---")
+    st.subheader("🍽️ Menu Actions")
 
-    # 4. Peak hour finding
-    peak_hour = df.groupby('hour')['final_total'].sum().idxmax()
-    peak_hr_pct = round(df.groupby('hour')['final_total'].sum().max() / total_rev * 100, 1)
-    insights.append(f"🕐 **Peak hour is {peak_hour}:00–{peak_hour+1}:00**, generating {peak_hr_pct}% of daily revenue. Ensure full prep and staffing.")
+    with st.expander(f"⭐ Protect your Stars ({len(stars)} items) — Never let these run out", expanded=True):
+        if not stars.empty:
+            star_list = ", ".join(f"**{r['item_name']}** ({int(r['qty'])} plates)"
+                                  for _, r in stars.head(5).iterrows())
+            st.success(
+                f"These items drive your revenue and volume: {star_list}. "
+                "**Actions:** (1) Always have ingredients stocked for these. "
+                "(2) Put them at eye-level on your display board. "
+                "(3) Train staff to recommend these first when asked. "
+                "(4) Never discount these — they sell themselves."
+            )
+        else:
+            st.info("No Stars identified in the selected period. Broaden your date range.")
 
-    # 5. Weekend vs weekday
-    wknd_rev  = df[df['is_weekend']]['final_total'].sum()
-    wknd_days = df[df['is_weekend']]['sale_date'].nunique()
-    wkday_rev = df[~df['is_weekend']]['final_total'].sum()
-    wkday_days = df[~df['is_weekend']]['sale_date'].nunique()
-    if wknd_days > 0 and wkday_days > 0:
-        wknd_daily = wknd_rev / wknd_days
-        wkday_daily = wkday_rev / wkday_days
-        if wknd_daily > wkday_daily * 1.2:
-            successes.append(f"🎉 Weekend days generate **{inr(int(wknd_daily))}** avg vs **{inr(int(wkday_daily))}** on weekdays. Weekend pull is strong.")
-        elif wkday_daily > wknd_daily * 1.1:
-            insights.append(f"📅 Weekdays outperform weekends per day. Consider weekend-specific promotions.")
+    with st.expander(f"🧩 Promote your Puzzles ({len(puzzles)} items) — Good price, low awareness", expanded=True):
+        if not puzzles.empty:
+            for _, row in puzzles.head(4).iterrows():
+                st.warning(
+                    f"**{row['item_name']}** (₹{int(row['avg_price'])}/plate, only {int(row['qty'])} plates sold) — "
+                    f"This item earns above-average revenue per plate but customers aren't ordering it enough. "
+                    f"**Try:** Feature it in your next Instagram story, place it as 'Chef's Pick' on the board, "
+                    f"or offer a free taste to walk-ins this weekend."
+                )
+        else:
+            st.info("No Puzzles found — every item either sells well or earns well. Great balance.")
 
-    # 6. Category bill penetration
-    for cat, grp in df.groupby('category'):
-        bp = bill_pct(grp, total_bills)
-        if bp > 50:
-            successes.append(f"✅ **{cat}** appears in **{bp}%** of all bills — extremely strong attachment rate.")
-        elif bp < 10:
-            warnings.append(f"⚠️ **{cat}** only appears in **{bp}%** of bills. Very low menu penetration.")
+    with st.expander(f"🐕 Review your Dogs ({len(dogs)} items) — Low volume + low price", expanded=False):
+        if not dogs.empty:
+            truly_dead = dogs[dogs['qty'] <= 5]
+            if not truly_dead.empty:
+                dead_names = ", ".join(f"**{r['item_name']}** ({int(r['qty'])} plates)"
+                                       for _, r in truly_dead.head(8).iterrows())
+                st.error(
+                    f"These items sold almost nothing: {dead_names}. "
+                    "**Action:** Remove them from the menu in the next 2 weeks unless they have a strategic reason to stay. "
+                    "A shorter menu reduces kitchen complexity, speeds up service, and reduces food waste."
+                )
+            low_dogs = dogs[dogs['qty'] > 5]
+            if not low_dogs.empty:
+                st.warning(
+                    f"{len(low_dogs)} items are in the Dog zone but still sell a few plates. "
+                    "Try repricing them ₹20–30 lower or bundling with a Star to test if demand responds."
+                )
+        else:
+            st.success("No Dogs in your menu. Every item is earning its place.")
 
-    # 7. Best performing category this week
-    cat_wk = df[df['sale_date'] > cutoff - pd.Timedelta(days=7)].groupby('category')['final_total'].sum()
-    if not cat_wk.empty:
-        top_cat = cat_wk.idxmax()
-        successes.append(f"🏆 **{top_cat}** is the highest revenue category this week ({inr(int(cat_wk.max()))}).")
+    with st.expander(f"💰 Pricing Opportunity ({len(price_opp)} items) — High volume, below-average price"):
+        if not price_opp.empty:
+            for _, row in price_opp.head(4).iterrows():
+                gap = int(price_thresh - row['avg_price'])
+                potential = int(row['qty'] * gap)
+                st.info(
+                    f"**{row['item_name']}** — sells {int(row['qty'])} plates but priced ₹{int(row['avg_price'])}, "
+                    f"which is ₹{gap} below the menu average. "
+                    f"A ₹{min(gap, 20)} price increase would add ~{inr(int(row['qty'] * min(gap, 20)))} revenue "
+                    f"without hurting volume significantly."
+                )
+        else:
+            st.success("Pricing looks well-calibrated. No obvious underpriced high-volume items.")
 
-    # Display
-    if successes:
-        st.subheader("✅ Positive Signals")
-        for s in successes:
-            st.success(s)
+    # ─────────────────────────────────────────────────────────────────────────────
+    # SECTION 3 — OPERATIONAL ACTIONS
+    # ─────────────────────────────────────────────────────────────────────────────
+    st.markdown("---")
+    st.subheader("⚙️ Operational Actions")
 
-    if warnings:
-        st.subheader("⚠️ Watch-Outs")
-        for w in warnings:
-            st.warning(w)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.info(
+            f"**Peak Hour: {peak_hr}:00–{peak_hr+1}:00** generates **{peak_pct}%** of daily revenue. "
+            f"Ensure all ingredients are prepped, all staff are on station, and the display board is clean and visible "
+            f"at least 30 minutes before this window."
+        )
+        if small_pct > 30:
+            st.warning(
+                f"**{small_pct}% of bills are under ₹200.** That's {small_bills:,} small-ticket orders. "
+                "These customers are ordering single items. "
+                "**Action:** Train staff to say: *'Would you like to add [Star item] for ₹X?'* — "
+                "even converting 20% of these to ₹300+ bills adds significant monthly revenue."
+            )
+        else:
+            st.success(f"Only {small_pct}% of bills are under ₹200. Customers are buying well.")
 
-    if insights:
-        st.subheader("📌 General Insights")
-        for i in insights:
-            st.info(i)
+    with col2:
+        st.warning(
+            f"**{weakest_day} is your slowest day** — avg revenue {inr(weakest_rev)} vs "
+            f"{inr(strongest_rev)} on {strongest_day}. "
+            f"**Action:** Run a {weakest_day}-only deal (e.g. 'Free extra piece on any Dimsum order every {weakest_day}') "
+            f"to drive foot traffic on slow days."
+        )
+        if dead_count > 0:
+            st.warning(
+                f"**{dead_count} menu items** from your full history have zero orders in the selected period. "
+                "Review and remove items that haven't sold in 30+ days — this simplifies operations and "
+                "lets kitchen staff focus on what moves."
+            )
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # SECTION 4 — UPSELL & COMBO OPPORTUNITIES
+    # ─────────────────────────────────────────────────────────────────────────────
+    st.markdown("---")
+    st.subheader("🤝 Upsell & Combo Opportunities")
+
+    if top_pair:
+        a, b = top_pair[0]
+        cnt  = top_pair[1]
+        a_price = int(me[me['item_name']==a]['avg_price'].values[0]) if a in me['item_name'].values else 0
+        b_price = int(me[me['item_name']==b]['avg_price'].values[0]) if b in me['item_name'].values else 0
+        combo_price = int((a_price + b_price) * 0.93)
+        st.success(
+            f"**Top basket pair: '{a}' + '{b}'** — ordered together **{cnt} times** "
+            f"(natural combo). Normal price: ₹{a_price + b_price}. "
+            f"**Action:** Create a named combo (e.g. 'Steamio Signature Duo') at ₹{combo_price} "
+            f"and put it on your board. It bundles existing demand into a single named offer — "
+            f"easier for customers to decide and slightly increases ticket size."
+        )
+
+    # Low bill penetration Puzzles = good items customers don't know about
+    low_pen_puzzles = []
+    for _, row in puzzles.iterrows():
+        bp = bill_pct(df[df['item_name']==row['item_name']], total_bills)
+        if bp < 5:
+            low_pen_puzzles.append((row['item_name'], bp, int(row['avg_price'])))
+    if low_pen_puzzles:
+        for item_name, bp, price in low_pen_puzzles[:2]:
+            st.info(
+                f"**{item_name}** (₹{price}) only appears in **{bp}%** of bills but commands a good price. "
+                "Most customers have never tried it — it's a hidden gem. "
+                "**Action:** Add it to your verbal upsell script: *'Have you tried our [item]? It's a chef favourite.'*"
+            )
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # SECTION 5 — THIS WEEK'S ACTION LIST
+    # ─────────────────────────────────────────────────────────────────────────────
+    st.markdown("---")
+    st.subheader("✅ This Week's Action List")
+    st.caption("Five specific things to do in the next 7 days, based on your data.")
+
+    actions = []
+
+    if not stars.empty:
+        top_star = stars.iloc[0]['item_name']
+        actions.append(f"**Stock up on {top_star}** — it's your top seller. Do not let it run out on any single day.")
+
+    if not puzzles.empty:
+        top_puzzle = puzzles.iloc[0]['item_name']
+        actions.append(f"**Feature '{top_puzzle}' on your board and social** — it's priced well but underordered. "
+                       "One Instagram reel or story featuring it could move the needle this week.")
+
+    if not price_opp.empty:
+        opp_item = price_opp.iloc[0]['item_name']
+        gap = int(price_thresh - price_opp.iloc[0]['avg_price'])
+        actions.append(f"**Test a ₹{min(gap,20)} price increase on '{opp_item}'** — it's selling above the popularity threshold "
+                       "but priced below average. A small price bump is unlikely to reduce demand significantly.")
+
+    actions.append(f"**Run a {weakest_day} special** — your weakest revenue day. "
+                   f"Even a small deal (free add-on, extra piece) can move the avg from {inr(weakest_rev)} closer to your "
+                   f"{strongest_day} numbers of {inr(strongest_rev)}.")
+
+    if small_pct > 25:
+        actions.append(f"**Brief your team on one upsell line** — {small_pct}% of bills are under ₹200. "
+                       "One trained prompt ('Would you like to add X?') during peak hour can meaningfully raise AOV.")
+    elif top_pair:
+        a2, b2 = top_pair[0]
+        actions.append(f"**List '{a2} + {b2}' as a named combo** on your board this week "
+                       f"— they're your most co-ordered pair. A named combo converts browsers to buyers faster.")
+
+    for i, action in enumerate(actions[:5], 1):
+        st.markdown(f"**{i}.** {action}")
 
     st.markdown("---")
-    st.caption("These insights are generated automatically from POS data patterns. "
-               "Add food cost data to unlock profitability-level recommendations.")
+    st.caption("Insights use the date range selected in the sidebar. "
+               "Widen the range for more reliable patterns. Narrow it to focus on a specific period.")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TAB 11 — PERFORMANCE REPORT
@@ -1481,16 +1680,55 @@ elif tab == "📋 Performance Report":
     st.markdown("---")
     st.subheader("Send This Report by Email")
     with st.expander("Configure & Send Email Report", expanded=False):
-        e1, e2 = st.columns(2)
-        smtp_host = e1.text_input("SMTP Host", value="smtp.gmail.com", key="smtp_host")
-        smtp_port = e2.number_input("SMTP Port", value=587, step=1, key="smtp_port")
-        e3, e4 = st.columns(2)
-        smtp_user = e3.text_input("From Email (your Gmail)", key="smtp_user")
-        smtp_pass = e4.text_input("App Password", type="password", key="smtp_pass",
-                                  help="Gmail: Settings → Security → App Passwords → create one for 'Mail'")
-        to_email = st.text_input("Send To (comma-separated)", key="smtp_to")
+        import json as _json
+        _cfg_path = "email_config.json"
+        _cfg_defaults = {
+            "smtp_host": "smtp.gmail.com", "smtp_port": 587,
+            "smtp_user": "", "smtp_pass": "", "recipients": "",
+            "daily_enabled": False,   "daily_time": "23:30",
+            "weekly_enabled": False,  "weekly_time": "23:30",
+            "monthly_enabled": False, "monthly_time": "23:30"
+        }
+        try:
+            with open(_cfg_path) as _f:
+                _cfg = {**_cfg_defaults, **_json.load(_f)}
+        except Exception:
+            _cfg = _cfg_defaults.copy()
 
-        if st.button("Send Report", key="send_email"):
+        e1, e2 = st.columns(2)
+        smtp_host = e1.text_input("SMTP Host", value=_cfg["smtp_host"], key="smtp_host")
+        smtp_port = e2.number_input("SMTP Port", value=int(_cfg["smtp_port"]), step=1, key="smtp_port")
+        e3, e4 = st.columns(2)
+        smtp_user = e3.text_input("From Email (your Gmail)", value=_cfg["smtp_user"], key="smtp_user")
+        smtp_pass = e4.text_input("App Password", value=_cfg["smtp_pass"], type="password", key="smtp_pass",
+                                  help="Gmail: Settings → Security → App Passwords → create one for 'Mail'")
+        to_email = st.text_input("Send To (comma-separated)", value=_cfg["recipients"], key="smtp_to")
+
+        st.markdown("**Scheduled Email Reports**")
+        sc1, sc2, sc3 = st.columns(3)
+        daily_on   = sc1.checkbox("Daily report", value=bool(_cfg["daily_enabled"]),   key="sch_daily")
+        weekly_on  = sc2.checkbox("Weekly report (Sunday)", value=bool(_cfg["weekly_enabled"]),  key="sch_weekly")
+        monthly_on = sc3.checkbox("Monthly report (last day)", value=bool(_cfg["monthly_enabled"]), key="sch_monthly")
+        s1, s2, s3 = st.columns(3)
+        daily_time   = s1.text_input("Daily send time (HH:MM)",   value=_cfg["daily_time"],   key="sch_daily_t",   disabled=not daily_on)
+        weekly_time  = s2.text_input("Weekly send time (HH:MM)",  value=_cfg["weekly_time"],  key="sch_weekly_t",  disabled=not weekly_on)
+        monthly_time = s3.text_input("Monthly send time (HH:MM)", value=_cfg["monthly_time"], key="sch_monthly_t", disabled=not monthly_on)
+
+        col_save, col_send = st.columns(2)
+        if col_save.button("💾 Save Email & Schedule Config", key="save_email_cfg"):
+            _new_cfg = {
+                "smtp_host": smtp_host, "smtp_port": int(smtp_port),
+                "smtp_user": smtp_user, "smtp_pass": smtp_pass,
+                "recipients": to_email,
+                "daily_enabled": daily_on,   "daily_time": daily_time,
+                "weekly_enabled": weekly_on, "weekly_time": weekly_time,
+                "monthly_enabled": monthly_on, "monthly_time": monthly_time
+            }
+            with open(_cfg_path, "w") as _f:
+                _json.dump(_new_cfg, _f, indent=2)
+            st.success("Configuration saved. The email scheduler will pick up the new settings on its next check.")
+
+        if col_send.button("📧 Send Report Now", key="send_email"):
             if not all([smtp_host, smtp_user, smtp_pass, to_email]):
                 st.error("Please fill in all email fields.")
             else:
